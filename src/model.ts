@@ -42,11 +42,17 @@ export type Patch = Partial<
   Pick<Job, 'manual' | 'strength' | 'sensitivity' | 'start' | 'clipDuration' | 'rect'>
 >
 export type Snapshot = { jobs: Job[]; settings: Preferences; paused: boolean; engineReady: boolean }
-export type GPU = { name: string; free: number; total: number; utilization: number }
+export type Capacity = { free: number; total: number }
+export type Resources = {
+  gpu: (Capacity & { name: string }) | null
+  ram: Capacity | null
+  commit: Capacity | null
+  limits: { ram: number; commit: number; autoVideo: number; other: number }
+}
 type ImportResult = { ids: string[]; rejected: string[] }
 interface StudioAPI {
   state(): Promise<Snapshot>
-  gpu(): Promise<GPU | null>
+  resources(): Promise<Resources | null>
   pick(): Promise<ImportResult>
   drop(files: File[]): Promise<ImportResult>
   folder(key: FolderKey): Promise<string | null>

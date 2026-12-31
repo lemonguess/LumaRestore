@@ -49,7 +49,7 @@ function copy(source, target) {
 if (!inspect(electron)?.isFile()) {
   throw new Error('未找到本地 Electron Windows 发行包')
 }
-for (const file of ['dist/index.html', main, 'engine/worker.py']) {
+for (const file of ['dist/index.html', main, 'engine/worker.py', 'engine/luma_resources.py']) {
   if (!inspect(path.join(root, file))?.isFile()) throw new Error('缺少打包文件 ' + file)
 }
 for (const dir of [root, release, portable, resources]) ensureDirectory(dir)
@@ -73,7 +73,9 @@ for (const file of fs.readdirSync(path.join(root, 'desktop'), { withFileTypes: t
     copy(path.join(root, 'desktop', file.name), path.join(stage, 'desktop', file.name))
   }
 }
-copy(path.join(root, 'engine', 'worker.py'), path.join(stage, 'engine', 'worker.py'))
+for (const script of ['worker.py', 'luma_resources.py']) {
+  copy(path.join(root, 'engine', script), path.join(stage, 'engine', script))
+}
 const notices = ['react', 'react-dom', 'scheduler', 'lucide-react'].map((dependency) => {
   const license = path.join(root, 'node_modules', dependency, 'LICENSE')
   return dependency + '\n\n' + fs.readFileSync(license, 'utf8')
@@ -86,8 +88,21 @@ fs.writeFileSync(
 )
 
 // Keep Electron's libraries, locales and both license files. Only the executable is renamed.
-copy(electron, executable)
-copy(runtime, portable)
+// An app-only refresh keeps an already installed, identical runtime in place.
+if (process.argv.includes('--app-only')) {
+  const versionFile = path.join(portable, 'version')
+  if (
+    !previous ||
+    !inspect(executable)?.isFile() ||
+    !inspect(versionFile)?.isFile() ||
+    fs.readFileSync(versionFile, 'utf8') !== fs.readFileSync(path.join(runtime, 'version'), 'utf8')
+  ) {
+    throw new Error('已有便携版与本次 Electron 版本不一致，请完整打包')
+  }
+} else {
+  copy(electron, executable)
+  copy(runtime, portable)
+}
 const backup = stage + '.previous'
 if (previous) fs.renameSync(app, backup)
 try {

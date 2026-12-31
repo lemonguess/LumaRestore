@@ -160,11 +160,73 @@ worker.copy_across_volumes(Path(sys.argv[2]), Path(sys.argv[3]))
         self.assertFalse(dest.exists())
         self.assertFalse(list(self.root.glob("*.partial")))
 
+    def status(self, ram=10, commit=14, gpu=20):
+        return {"ram": {"free": ram, "total": 32}, "commit": {"free": commit, "total": 64},
+                "gpu": {"free": gpu, "total": 24, "name": "RTX"}, "limits": worker.luma_resources.LIMITS}
+
     def test_check_budget_before_loading_torch(self):
-        with patch.object(worker, "check_ram") as ram, patch.object(worker.sp, "check_output", return_value=b"2000"):
-            with self.assertRaisesRegex(worker.JobError, "显存"):
+        with patch.object(worker.luma_resources, "snapshot", return_value=self.status(gpu=2)) as snapshot:
+            with self.assertRaisesRegex(worker.JobError, "^启动资源不足.*显存"):
                 worker.prepare_gpu(self.job())
-            ram.assert_called_once()
+            snapshot.assert_called_once()
+
+    def test_startup_budget_targets_individual_shortages(self):
+        for key, label in (("ram", "可用物理内存"), ("commit", "可提交内存"), ("gpu", "可用显存")):
+            status = self.status(**{key: 3.456})
+            with self.assertRaisesRegex(worker.JobError, "^启动资源不足") as caught:
+                worker.startup_budget(self.job(), status)
+            message = str(caught.exception)
+            self.assertIn(label, message)
+            self.assertIn("3.45 GiB", message)
+            self.assertEqual(message.count("至少需要"), 1)
+        with self.assertRaisesRegex(worker.JobError, "^启动资源不足.*物理内存.*可提交内存.*显存") as caught:
+            worker.startup_budget(self.job(), self.status(ram=5.9999, commit=2, gpu=5.3999))
+        self.assertIn("5.99 GiB", str(caught.exception))
+        self.assertIn("5.39 GiB", str(caught.exception))
+
+    def test_startup_budget_exact_thresholds_and_user_cap(self):
+        self.assertAlmostEqual(worker.startup_budget(self.job(), self.status(6, 6, 5.4)), 4.8)
+        self.assertEqual(worker.startup_budget(self.job(), self.status()), 16)
+        self.assertAlmostEqual(worker.startup_budget(self.job(gpuMemory=0), self.status()), 19.4)
+        with self.assertRaisesRegex(worker.JobError, "^启动资源不足.*显存预算"):
+            worker.startup_budget(self.job(gpuMemory=3), self.status())
+        video = dict(kind="video", output=str(self.root / "视频.mp4"))
+        self.assertAlmostEqual(worker.startup_budget(self.job(**video), self.status(6, 6, 5.4)), 4.8)
+        auto = self.job(**video, rect=None)
+        self.assertAlmostEqual(worker.startup_budget(auto, self.status(6, 6, 8)), 7.4)
+        with self.assertRaisesRegex(worker.JobError, "^启动资源不足.*8 GiB"):
+            worker.startup_budget(auto, self.status(gpu=7.999))
+
+    def test_probe_unavailable_is_not_zero(self):
+        with patch.object(worker.luma_resources, "memory", return_value=(None, None)), \
+                patch.object(worker.sp, "check_output", side_effect=FileNotFoundError()):
+            status = worker.luma_resources.snapshot()
+        self.assertTrue(all(status[key] is None for key in ("ram", "commit", "gpu")))
+        with self.assertRaisesRegex(worker.JobError, "^无法读取.*物理内存.*可提交内存.*显存"):
+            worker.startup_budget(self.job(), status)
+
+    def test_nvidia_values_are_exact_gib(self):
+        with patch.object(worker.sp, "check_output", return_value=b"6977, 24455, NVIDIA GeForce RTX 5090 D v2\r\n") as call:
+            self.assertEqual(worker.luma_resources.gpu(),
+                             {"free": 6977/1024, "total": 24455/1024, "name": "RTX 5090 D v2"})
+            self.assertIn("0", call.call_args.args[0])
+        for raw in (b"N/A, 20000, RTX", b"0, 0, RTX", b"bad", b"NaN, 3, RTX"):
+            with patch.object(worker.sp, "check_output", return_value=raw):
+                self.assertIsNone(worker.luma_resources.gpu())
+
+    def test_isolated_probe_contract(self):
+        proc = subprocess.run([ENGINE / "python.exe", "-I", "-S", "-B", ROOT / "engine" / "luma_resources.py"],
+                              cwd=self.root, capture_output=True, encoding="utf-8", timeout=12, check=True)
+        self.assertEqual(len(proc.stdout.splitlines()), 1)
+        status = json.loads(proc.stdout)
+        self.assertEqual(set(status), {"ram", "commit", "gpu", "limits"})
+        self.assertEqual(status["limits"], {"ram": 6, "commit": 6, "autoVideo": 8, "other": 5.4})
+        for key in ("ram", "commit", "gpu"):
+            if status[key] is not None:
+                self.assertTrue(0 <= status[key]["free"] <= status[key]["total"])
+        if os.name == "nt":
+            self.assertIsNotNone(status["ram"])
+            self.assertIsNotNone(status["commit"])
 
     def make_video(self, audio):
         path = self.root / "视频 test.mp4"

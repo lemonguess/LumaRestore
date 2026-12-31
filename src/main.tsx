@@ -7,7 +7,6 @@ import {
   ChevronRight,
   Clock3,
   Copy,
-  Cpu,
   FolderOpen,
   GalleryHorizontalEnd,
   Images,
@@ -32,6 +31,7 @@ import {
   ChevronDown,
 } from 'lucide-react'
 import Viewer from './Viewer'
+import { useResources, ResourcePanel, ResourceMessage } from './Resources'
 import { Settings, SensitivityPicker, Strength } from './Settings'
 import {
   api,
@@ -42,7 +42,6 @@ import {
   size,
   statusName,
   uri,
-  type GPU,
   type Job,
   type Patch,
   type Snapshot,
@@ -85,8 +84,7 @@ function Mark() {
   )
 }
 function App() {
-  const [state, setState] = useState<Snapshot | null>(null),
-    [gpu, setGpu] = useState<GPU | null>(null)
+  const [state, setState] = useState<Snapshot | null>(null)
   const [selected, select] = useState(''),
     [filter, filterBy] = useState('all'),
     [cursor, setCursor] = useState(0)
@@ -109,17 +107,7 @@ function App() {
       .state()
       .then(setState)
       .catch((e) => notify(message(e)))
-    const refresh = () =>
-      api
-        .gpu()
-        .then(setGpu)
-        .catch(() => setGpu(null))
-    refresh()
-    const gpuTimer = setInterval(refresh, 7000)
-    return () => {
-      off()
-      clearInterval(gpuTimer)
-    }
+    return off
   }, [notify])
   const jobs = state?.jobs || []
   const currentFilter = filters.find((f) => f.id === filter) ?? filters[0]
@@ -127,6 +115,11 @@ function App() {
   const job = list.find((j) => j.id === selected) ?? list[0]
   const wantDraw = job ? job.manual || !!job.rect : state?.settings.manual
   const drawing = !!job && !!wantDraw && editable(job)
+  const reading = useResources(
+    state?.settings.engineDir,
+    (job ? job.kind === 'video' : filter !== 'image') && !wantDraw,
+    job?.status === 'error' ? job.finishedAt : undefined,
+  )
   const processing = jobs.filter(busy)
   const ready = list.filter((j) => j.status === 'ready' && (!j.manual || j.rect))
   async function handle<T>(promise: Promise<T>) {
@@ -200,7 +193,6 @@ function App() {
     ? job.output.slice(0, Math.max(job.output.lastIndexOf('/'), job.output.lastIndexOf('\\')))
     : prefs.outputDir
   const range = job?.kind === 'video' && editable(job)
-  const gpuFree = gpu ? gpu.free / 1024 : null
   return (
     <div
       className={'studio' + (collapsed ? ' collapsed' : '')}
@@ -247,29 +239,11 @@ function App() {
           ))}
         </nav>
         <div className="sidebottom">
-          <div className="gpu">
-            <strong>
-              <Cpu size={15} />
-              {gpu?.name || '本地引擎'}
-            </strong>
-            {gpu && (
-              <>
-                <div className="bar">
-                  <i style={{ width: 100 - (100 * gpu.free) / gpu.total + '%' }} />
-                </div>
-                <div className="usage">
-                  <span>空闲显存</span>
-                  <span>
-                    {(gpu.free / 1024).toFixed(1)} / {Math.round(gpu.total / 1024)} GB
-                  </span>
-                </div>
-              </>
-            )}
-            <div className="readiness">
-              <i className={state.engineReady ? 'ok' : ''} />
-              {state.engineReady ? '本地模型就绪' : '待配置引擎'}
-            </div>
-          </div>
+          <ResourcePanel
+            reading={reading}
+            installed={state.engineReady}
+            running={jobs.some((j) => j.status === 'running')}
+          />
           <button className="nav" onClick={() => reveal()}>
             <FolderOpen />
             输出文件夹
@@ -382,7 +356,10 @@ function App() {
                             {row.width} × {row.height} · {size(row.bytes)}
                           </small>
                         </div>
-                        <div className={'status ' + row.status} title={row.stage}>
+                        <div
+                          className={'status ' + row.status}
+                          title={row.status === 'error' ? '上次失败 · ' + row.stage : row.stage}
+                        >
                           {row.status === 'running' ? (
                             <>
                               <div className="progressText">
@@ -571,15 +548,7 @@ function App() {
                   </p>
                 </div>
               )}
-              {failed && <p className="err">{job.stage}</p>}
-              {!active &&
-                !done &&
-                job &&
-                !failed &&
-                gpuFree !== null &&
-                gpuFree < (job.kind === 'video' && !wantDraw ? 8 : 5.5) && (
-                  <p className="warn">空闲显存偏低，建议等待其他渲染结束。</p>
-                )}
+              {job && !active && !done && <ResourceMessage reading={reading} job={job} />}
               {done && (
                 <button className="link again" onClick={copy}>
                   <Copy />

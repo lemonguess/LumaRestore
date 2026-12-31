@@ -56,27 +56,45 @@ function engineLocation() {
   ]
   return options.find(checkEngine) || options[1]
 }
-function gpu() {
+// Only the trusted local runtime can supply the same counters used by the worker.
+function probeResources(engineDir) {
+  if (!checkEngine(engineDir)) return Promise.resolve(null)
   return new Promise((resolve) => {
-    const exe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'nvidia-smi.exe')
     execFile(
-      exe,
-      [
-        '-i',
-        '0',
-        '--query-gpu=name,memory.free,memory.total,utilization.gpu',
-        '--format=csv,noheader,nounits',
-      ],
-      { timeout: 5000, windowsHide: true },
-      (err, out) => {
-        if (err) return resolve(null)
-        const [name, free, total, utilization] = out.trim().split(', ')
-        resolve({
-          name: name.replace('NVIDIA GeForce ', ''),
-          free: Number(free),
-          total: Number(total),
-          utilization: Number(utilization),
-        })
+      path.join(engineDir, 'python.exe'),
+      ['-I', '-S', '-B', path.join(root, 'engine', 'luma_resources.py')],
+      {
+        cwd: engineDir,
+        windowsHide: true,
+        timeout: 8000,
+        maxBuffer: 16384,
+        encoding: 'utf8',
+      },
+      (error, stdout) => {
+        if (error) return resolve(null)
+        try {
+          const data = JSON.parse(stdout)
+          for (const key of ['gpu', 'ram', 'commit']) {
+            const counter = data[key]
+            if (
+              !counter ||
+              !Number.isFinite(counter.free) ||
+              !Number.isFinite(counter.total) ||
+              counter.total <= 0 ||
+              counter.free < 0
+            )
+              data[key] = null
+          }
+          if (
+            !['ram', 'commit', 'autoVideo', 'other'].every(
+              (k) => Number.isFinite(data.limits?.[k]) && data.limits[k] > 0,
+            )
+          )
+            return resolve(null)
+          resolve(data)
+        } catch {
+          resolve(null)
+        }
       },
     )
   })
@@ -105,7 +123,11 @@ function serve(store, media) {
     }
   })
 }
-async function openStudio({ hidden = false, home = app.getPath('userData') } = {}) {
+async function openStudio({
+  hidden = false,
+  home = app.getPath('userData'),
+  readResources = probeResources,
+} = {}) {
   fs.mkdirSync(home, { recursive: true })
   const base = path.join(app.getPath('videos'), 'LumaRestore')
   const store = new Store(path.join(home, 'studio.sqlite'), {
@@ -206,7 +228,16 @@ async function openStudio({ hidden = false, home = app.getPath('userData') } = {
     return { rejected, ids }
   }
   channel('state', snapshot)
-  channel('gpu', gpu)
+  let pendingProbe = null
+  channel('resources', () => {
+    const { engineDir } = store.settings()
+    if (pendingProbe?.engineDir === engineDir) return pendingProbe.result
+    const result = readResources(engineDir).finally(() => {
+      if (pendingProbe?.result === result) pendingProbe = null
+    })
+    pendingProbe = { engineDir, result }
+    return result
+  })
   channel('import', importFiles)
   channel('pick', async () => {
     const { filePaths } = await dialog.showOpenDialog(win, {

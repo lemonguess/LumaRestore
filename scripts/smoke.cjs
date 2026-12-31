@@ -29,6 +29,21 @@ app.on('window-all-closed', () => {})
 // The scheme must be registered by the real main module before app readiness.
 const { openStudio } = require(path.join(appDir, 'desktop', 'main.cjs'))
 
+// Resource snapshots are in GiB. Start with enough headroom for the existing UI tests.
+const pressure = {
+  ram: { free: 4.6, total: 31.87 },
+  commit: { free: 2.1, total: 81.9 },
+  gpu: { free: 1.4, total: 23.9, name: 'Test GPU' },
+  limits: { ram: 6, commit: 6, autoVideo: 8, other: 5.4 },
+}
+const available = {
+  ...pressure,
+  ram: { ...pressure.ram, free: 14 },
+  commit: { ...pressure.commit, free: 14 },
+  gpu: { ...pressure.gpu, free: 14 },
+}
+let fixture = available
+
 async function check({ win, store, queue, importFiles }) {
   const page = win.webContents
   page.setBackgroundThrottling(false)
@@ -251,6 +266,48 @@ async function check({ win, store, queue, importFiles }) {
   await until('manual submit enabled', () => !!document.querySelector('.run:enabled'))
   await snapshot('selection')
 
+  async function refreshResources(next) {
+    await until(
+      'resource refresh button',
+      () => !!document.querySelector('.gpu button[title="刷新资源"]:enabled'),
+    )
+    fixture = next
+    await click('.gpu', '刷新资源')
+  }
+  const lowValuesVisible = () =>
+    ['.gpu', '.resource-warning'].every((selector) => {
+      const node = document.querySelector(selector)
+      return (
+        node?.getClientRects().length && ['4.6', '2.1', '1.4'].every((v) => node.innerText.includes(v))
+      )
+    })
+  await refreshResources(pressure)
+  await until('matching free RAM, commit and GPU memory in both panels', lowValuesVisible)
+  store.update(photo.id, {
+    status: 'error',
+    stage: '系统空闲内存或可提交内存只剩 2.9 GB，请在其他任务释放内存后重试。',
+    finishedAt: Date.now(),
+  })
+  queue.notify()
+  await until(
+    'historical error in the selected row',
+    () => !!document.querySelector('.row.selected .error'),
+  )
+  assert.ok(await execute(lowValuesVisible), 'A stale error replaced the current resource readings')
+  assert.doesNotMatch(await execute(() => document.querySelector('.insfoot').innerText), /2\.9/)
+  assert.doesNotMatch(await execute(() => document.querySelector('.gpu').innerText), /就绪/)
+  await snapshot('resources')
+  await refreshResources(available)
+  await until('released memory clears the live warning', () => {
+    const text = document.querySelector('.gpu')?.innerText || ''
+    return (
+      !document.querySelector('.resource-warning') && (text.match(/\b14(?:\.0)?\b/g) || []).length >= 3
+    )
+  })
+  store.update(photo.id, { status: 'ready', stage: '待处理', finishedAt: null })
+  queue.notify()
+  await until('restored selected task', () => !!document.querySelector('.row.selected .ready'))
+
   if (process.env.LUMA_TEST_VIDEO) {
     const movie = await importAndSelect(path.resolve(process.env.LUMA_TEST_VIDEO), 'video')
     assert.notEqual(movie.preview, 'still', 'Use a playable test video to verify play and seek')
@@ -321,7 +378,7 @@ async function check({ win, store, queue, importFiles }) {
 
 async function main() {
   await app.whenReady()
-  const studio = await openStudio({ hidden: true, home })
+  const studio = await openStudio({ hidden: true, home, readResources: async () => fixture })
   try {
     await check(studio)
   } finally {

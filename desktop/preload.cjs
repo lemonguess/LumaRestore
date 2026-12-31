@@ -3,7 +3,7 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron')
 const call = (name, ...args) => ipcRenderer.invoke('studio:' + name, ...args)
 contextBridge.exposeInMainWorld('studio', {
   state: () => call('state'),
-  gpu: () => call('gpu'),
+  resources: () => call('resources'),
   pick: () => call('pick'),
   drop: (files) => call('import', Array.from(files, (f) => webUtils.getPathForFile(f)).filter(Boolean)),
   folder: (key) => call('folder', key),

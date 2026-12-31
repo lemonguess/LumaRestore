@@ -20,6 +20,13 @@ from uuid import uuid4
 import numpy as np
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+# Kukkiri's python312._pth excludes the directory of a script launched by filename.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    import luma_resources
+finally:
+    sys.path.pop(0)
+
 VERSION = "ltx-v1.2"
 HIDDEN = getattr(sp, "CREATE_NO_WINDOW", 0)
 LOCAL_VIDEO = ["-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,avi,mpeg,mpegts,asf,flv,webm,ogg,mxf"]
@@ -126,38 +133,38 @@ def configure(job, folder):
     tempfile.tempdir = str(folder)
 
 
-def check_ram():
-    if os.name != "nt":
-        return
-    import ctypes
-
-    class MemoryStatus(ctypes.Structure):
-        _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32)] + [
-            (name, ctypes.c_uint64) for name in
-            ("physical", "available", "commit", "commit_free", "virtual", "virtual_free", "extended")]
-
-    status = MemoryStatus()
-    status.length = ctypes.sizeof(status)
-    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
-        raise JobError("无法读取系统内存信息，请稍后重试。")
-    available = min(status.available, status.commit_free) / 2**30
-    if available < 6:
-        raise JobError(f"系统空闲内存或可提交内存只剩 {available:.1f} GB，请在其他任务释放内存后重试。")
+def startup_budget(job, status):
+    limits = status["limits"]
+    minimum = limits["autoVideo" if job.kind == "video" and job.rect is None else "other"]
+    needed = (("ram", "可用物理内存", limits["ram"]),
+              ("commit", "可提交内存", limits["commit"]),
+              ("gpu", "可用显存", minimum))
+    short, missing = [], []
+    for key, label, required in needed:
+        reading = status[key]
+        if reading is None:
+            missing.append(label)
+        elif reading["free"] < required:
+            # Never round a failing value up to the displayed threshold.
+            available = math.floor(reading["free"] * 100) / 100
+            short.append(f"{label} {available:.2f} GiB（至少需要 {required:g} GiB）")
+    reserve = 0.6
+    if job.gpu_memory and job.gpu_memory < round(minimum - reserve, 1):
+        short.append(f"显存预算过低，请将预算调至至少 {minimum - reserve:g} GiB")
+    if short:
+        if missing:
+            short.append("无法读取" + "、".join(missing))
+        raise JobError("启动资源不足，" + "，".join(short) + "。请释放相应资源后重试。")
+    if missing:
+        raise JobError("无法读取" + "、".join(missing) + "，请检查系统和 NVIDIA 驱动后重试。")
+    free = status["gpu"]["free"]
+    return min(job.gpu_memory or free, free - reserve)
 
 
 def prepare_gpu(job):
     # Check idle VRAM before importing torch so an already busy GPU is left alone.
-    check_ram()
-    smi = Path(os.environ.get("SystemRoot", "C:/Windows")) / "System32" / "nvidia-smi.exe"
-    try:
-        free = int(sp.check_output([smi, "--query-gpu=memory.free", "--format=csv,noheader,nounits",
-                                    "-i", "0"], timeout=10, creationflags=HIDDEN)) / 1024
-    except (ValueError, sp.SubprocessError, OSError) as exc:
-        raise JobError("无法读取 NVIDIA 显存，请检查显卡驱动。") from exc
+    budget = startup_budget(job, luma_resources.snapshot())
     auto_video = job.kind == "video" and job.rect is None
-    budget = min(job.gpu_memory or free, free - 0.6)
-    if budget < (7.4 if auto_video else 4.8):
-        raise JobError(f"当前空闲显存 {free:.1f} GB，请等其他渲染任务结束后重试，自动视频模式建议至少留 8 GB。")
     os.environ["KUKKIRI_GPU_MEMORY_GB"] = f"{budget:.2f}"
     if budget < 10:
         os.environ["KUKKIRI_LTX_PREFETCH"] = "0"
