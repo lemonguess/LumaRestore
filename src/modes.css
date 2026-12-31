@@ -1,0 +1,88 @@
+.defaults .default-mode {
+  grid-column: 1 / -1;
+}
+.seg.mode-picker {
+  width: 100%;
+  margin-bottom: 16px;
+}
+.seg.mode-picker button {
+  transition: transform 0.16s;
+}
+.seg.mode-picker button.on {
+  color: var(--blue);
+}
+.upscale-panel .modelmark {
+  background: linear-gradient(145deg, #70dbdf, #398eda 62%, #5776e5);
+}
+.upscale-panel .model small {
+  color: #226998;
+  background: #e2f3ff;
+  margin-left: 1px;
+}
+.upscale-size {
+  margin: 15px 0 0;
+  padding: 2px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #f6faffb8;
+  font-size: 12px;
+  color: var(--muted);
+}
+.upscale-size > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 0;
+}
+.upscale-size dd {
+  margin: 0;
+  color: #364761;
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.upscale-size > div + div {
+  border-top: 1px solid var(--line);
+}
+.upscale-size > div:last-child dd {
+  color: var(--blue);
+}
+.upscale-size > div.exceeds-limit dd {
+  color: #ad5d0e;
+}
+.upscale-panel .note {
+  color: #64758b;
+}
+.upscale-limit,
+.upscale-missing {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 10px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: #fff3dc;
+  color: #905815;
+  font-size: 12px;
+}
+.upscale-limit svg {
+  margin-top: 2px;
+}
+.upscale-missing {
+  align-items: center;
+}
+.upscale-missing .link {
+  color: #095dbb;
+  margin-left: auto;
+}
+@media (max-height: 800px) {
+  .seg.mode-picker {
+    margin-bottom: 11px;
+  }
+  .upscale-size {
+    margin-top: 10px;
+  }
+  .upscale-size > div {
+    padding: 6px 0;
+  }
+}

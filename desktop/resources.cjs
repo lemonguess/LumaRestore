@@ -31,7 +31,7 @@ function probeResources(engineDir) {
               data[key] = null
           }
           if (
-            !['ram', 'commit', 'autoVideo', 'other'].every(
+            !['ram', 'commit', 'autoVideo', 'other', 'upscale'].every(
               (k) => Number.isFinite(data.limits?.[k]) && data.limits[k] > 0,
             )
           )
@@ -56,7 +56,12 @@ function planStart(sample, job, settings, active) {
     return { reason: '无法读取系统资源，请检查显卡驱动' }
   }
   const { limits } = sample
-  const gpuMinimum = job.kind === 'video' && !job.rect ? limits.autoVideo : limits.other
+  const gpuMinimum =
+    job.mode === 'upscale'
+      ? limits.upscale
+      : job.kind === 'video' && !job.rect
+        ? limits.autoVideo
+        : limits.other
   const required = { gpu: gpuMinimum, ram: limits.ram, commit: limits.commit }
   const pool = {},
     free = {},
@@ -74,10 +79,18 @@ function planStart(sample, job, settings, active) {
   // Share available VRAM without lowering a worker below its model's startup
   // requirement. The worker independently keeps 0.6 GiB for the CUDA context.
   const share = Math.max(gpuMinimum, free.gpu / slots)
+  // Upscaling can use smaller tiles when sharing the GPU. A single worker
+  // only needs capacity for the larger tile, even on a high-memory GPU.
   const gpuMemory =
-    slots === 1 && !active.length
-      ? settings.gpuMemory
-      : Math.min(settings.gpuMemory, Number((share - 0.6).toFixed(3)))
+    job.mode === 'upscale'
+      ? Number(
+          (
+            Math.min(free.gpu, (settings.concurrency ?? 1) > 1 || active.length ? gpuMinimum : 5) - 0.6
+          ).toFixed(3),
+        )
+      : slots === 1 && !active.length
+        ? settings.gpuMemory
+        : Math.min(settings.gpuMemory, Number((share - 0.6).toFixed(3)))
   const reserve = { ...required, gpu: Math.min(free.gpu, Math.max(gpuMinimum, gpuMemory + 0.6)) }
   return { pool, reserve, gpuMemory }
 }

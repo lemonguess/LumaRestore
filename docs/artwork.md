@@ -8,4 +8,4 @@ A premium nature photograph for an Alpine landscape sample in a desktop photo ap
 
 ## 界面素材
 
-应用图标来自 `src/main.tsx` 的原创矢量图形。工作台截图来自应用自带示例，隐藏了本机 GPU 信息。界面中的功能图标使用 [Lucide](https://github.com/lucide-icons/lucide)。
+应用图标来自 `src/main.tsx` 的原创矢量图形。工作台和超分设置截图来自应用自带示例，设备读数使用测试数据，画面展示的是处理前的选区与参数。界面中的功能图标使用 [Lucide](https://github.com/lucide-icons/lucide)。

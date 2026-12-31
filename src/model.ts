@@ -1,6 +1,8 @@
 export type Rect = { x: number; y: number; w: number; h: number }
 export type Sensitivity = 'low' | 'normal' | 'high'
+export type ProcessingMode = 'repair' | 'upscale'
 export type Preferences = {
+  defaultMode: ProcessingMode
   concurrency: number
   manual: boolean
   engineDir: string
@@ -13,6 +15,7 @@ export type Preferences = {
 }
 export type FolderKey = 'workspaceDir' | 'outputDir' | 'engineDir'
 export type Job = {
+  mode?: ProcessingMode
   manual: boolean
   id: string
   name: string
@@ -43,15 +46,24 @@ export type Job = {
   retryAt?: number | null
 }
 export type Patch = Partial<
-  Pick<Job, 'manual' | 'strength' | 'sensitivity' | 'start' | 'clipDuration' | 'rect' | 'rects'>
+  Pick<
+    Job,
+    'mode' | 'manual' | 'strength' | 'sensitivity' | 'start' | 'clipDuration' | 'rect' | 'rects'
+  >
 >
-export type Snapshot = { jobs: Job[]; settings: Preferences; paused: boolean; engineReady: boolean }
+export type Snapshot = {
+  jobs: Job[]
+  settings: Preferences
+  paused: boolean
+  engineReady: boolean
+  upscaleReady: boolean
+}
 export type Capacity = { free: number; total: number }
 export type Resources = {
   gpu: (Capacity & { name: string }) | null
   ram: Capacity | null
   commit: Capacity | null
-  limits: { ram: number; commit: number; autoVideo: number; other: number }
+  limits: { ram: number; commit: number; autoVideo: number; other: number; upscale: number }
 }
 type ImportResult = { ids: string[]; rejected: string[] }
 interface StudioAPI {
@@ -93,7 +105,7 @@ export const size = (bytes: number) =>
 export const statusName = {
   queued: '排队中',
   ready: '待处理',
-  running: '修复中',
+  running: '处理中',
   done: '已完成',
   error: '失败',
   cancelled: '已取消',

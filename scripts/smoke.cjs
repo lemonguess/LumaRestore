@@ -34,7 +34,7 @@ const pressure = {
   ram: { free: 4.6, total: 31.87 },
   commit: { free: 2.1, total: 81.9 },
   gpu: { free: 1.4, total: 23.9, name: 'Test GPU' },
-  limits: { ram: 6, commit: 6, autoVideo: 8, other: 5.4 },
+  limits: { ram: 6, commit: 6, autoVideo: 8, other: 5.4, upscale: 3 },
 }
 const available = {
   ...pressure,
@@ -110,7 +110,7 @@ async function check({ win, store, queue, importFiles }) {
     )
     await until(
       'new value for ' + selector,
-      (s, v) => +document.querySelector(s)?.value === v,
+      (s, v) => document.querySelector(s)?.value === String(v),
       selector,
       value,
     )
@@ -197,6 +197,8 @@ async function check({ win, store, queue, importFiles }) {
   const concurrency = '.modal select[aria-label="任务并发数"]'
   assert.equal(store.settings().concurrency, 1)
   assert.equal(await execute((s) => document.querySelector(s)?.value, concurrency), '1')
+  assert.equal(store.settings().defaultMode, 'repair')
+  await change('.modal select[aria-label="新任务处理模式"]', 'upscale')
   await change(concurrency, 2)
   await change('.modal select[aria-label="保留时间"]', 7)
   await change('.modal input[aria-label="修复强度"]', 1)
@@ -212,6 +214,7 @@ async function check({ win, store, queue, importFiles }) {
     const { settings } = await window.studio.state()
     return (
       !document.querySelector('.modal') &&
+      settings.defaultMode === 'upscale' &&
       settings.concurrency === 2 &&
       settings.strength === 1 &&
       settings.sensitivity === 'high' &&
@@ -220,6 +223,17 @@ async function check({ win, store, queue, importFiles }) {
     )
   })
   await execute(() => document.querySelector('.toast')?.click())
+  await until(
+    'empty workspace uses the saved default',
+    () => !!document.querySelector('.mode-picker [data-mode="upscale"][aria-pressed="true"]'),
+  )
+  await click('.mode-picker', '局部修复')
+  await until(
+    'changing the default from the empty workspace',
+    async () =>
+      (await window.studio.state()).settings.defaultMode === 'repair' &&
+      !!document.querySelector('.mode-picker [data-mode="repair"][aria-pressed="true"]'),
+  )
   const sample = path.join(root, 'public', 'alpine.png')
   const photo = await importAndSelect(
     fs.existsSync(sample) ? sample : path.join(appDir, 'dist', 'alpine.png'),
@@ -331,6 +345,41 @@ async function check({ win, store, queue, importFiles }) {
   assert.deepEqual(await savedRegions(2), both)
   await until('manual submit enabled', () => !!document.querySelector('.run:enabled'))
   await snapshot('selection')
+
+  if (await execute(async () => (await window.studio.state()).upscaleReady)) {
+    await click('.mode-picker', '超分放大')
+    await until(
+      'upscale hides repair selections and shows the doubled output dimensions',
+      async (id) => {
+        const { jobs } = await window.studio.state()
+        const job = jobs.find((j) => j.id === id)
+        const size = document.querySelector('.upscale-panel .upscale-size')
+        const dimensions = size?.innerText.replaceAll(',', '').match(/\d+/g)?.map(Number)
+        return (
+          job?.mode === 'upscale' &&
+          !!document.querySelector('.mode-picker [data-mode="upscale"][aria-pressed="true"]') &&
+          document.querySelector('.run:enabled')?.textContent.trim() === '开始超分' &&
+          !document.querySelector('.frame .rect') &&
+          size?.getClientRects().length > 0 &&
+          dimensions?.includes(job.width * 2) &&
+          dimensions.includes(job.height * 2)
+        )
+      },
+      photo.id,
+    )
+    await snapshot('upscale')
+    await click('.mode-picker', '局部修复')
+    await until(
+      'switch back to local repair',
+      async (id) => {
+        const { jobs } = await window.studio.state()
+        return jobs.find((j) => j.id === id)?.mode === 'repair'
+      },
+      photo.id,
+    )
+    assert.deepEqual(await savedRegions(2), both)
+    assert.equal(attempts, 0)
+  }
 
   async function refreshResources(next) {
     await until(

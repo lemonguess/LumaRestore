@@ -60,7 +60,8 @@ export default function Viewer({ job, draw, onRects, onCursor }: Props) {
   const aspect = job ? job.width / job.height : 1.5
   const canCompare = demo || (output && !still)
   const show = mode === 'split' && canCompare
-  const regions = useRegions(job, draw, onRects, () => video.current?.pause())
+  const upscale = job?.mode === 'upscale'
+  const regions = useRegions(upscale ? undefined : job, draw, onRects, () => video.current?.pause())
   const first = !playing && cursor < 0.001
   const poster = movie ? uri(job, 'poster') + (begin ? '?view=trim' : '') : ''
   useLayoutEffect(() => {
@@ -296,8 +297,8 @@ export default function Viewer({ job, draw, onRects, onCursor }: Props) {
                   <ChevronsLeftRight size={18} />
                 </span>
               </div>
-              <span className="stamp left">{demo ? '像素化' : '修复前'}</span>
-              <span className="stamp right">{demo ? '清晰原图' : '修复后'}</span>
+              <span className="stamp left">{demo ? '像素化' : upscale ? '超分前' : '修复前'}</span>
+              <span className="stamp right">{demo ? '清晰原图' : upscale ? '超分后' : '修复后'}</span>
             </>
           )}
           {regions.overlay}
@@ -341,13 +342,15 @@ export default function Viewer({ job, draw, onRects, onCursor }: Props) {
             ? '拖动分隔线体验对比 · 原创示例，未运行模型'
             : still
               ? output
-                ? '当前格式仅播放修复结果'
+                ? '当前格式仅播放处理结果'
                 : black
                   ? '首帧为黑色，当前格式仅支持静帧预览'
                   : '当前格式提供首帧预览'
               : show
-                ? '拖动分隔线查看修复前后'
-                : '原始尺寸 ' + job.width + ' × ' + job.height}
+                ? '拖动分隔线对比原片和结果'
+                : upscale && mode === 'result'
+                  ? '输出尺寸 ' + job.width * 2 + ' × ' + job.height * 2
+                  : '原始尺寸 ' + job.width + ' × ' + job.height}
         </div>
       )}
     </section>

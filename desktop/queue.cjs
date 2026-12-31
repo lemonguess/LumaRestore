@@ -13,6 +13,10 @@ function number(value, min, max) {
 }
 function parameters(job, patch) {
   const result = {}
+  if ('mode' in patch) {
+    if (!['repair', 'upscale'].includes(patch.mode)) throw Error('无效的处理模式')
+    result.mode = patch.mode
+  }
   if ('manual' in patch) {
     if (typeof patch.manual !== 'boolean') throw Error('修复范围无效')
     result.manual = patch.manual
@@ -57,24 +61,28 @@ function endTree(child) {
     )
   } else child.kill('SIGTERM')
 }
-function checkEngine(dir) {
-  const required = [
-    'python.exe',
-    'ffmpeg/ffmpeg.exe',
-    'ffmpeg/ffprobe.exe',
-    'models/ltx-v1.2/restorer.safetensors',
-    'models/ltx-v1.2/detector.safetensors',
-    'models/ltx-v1.2/detector.json',
-    'models/ltx-v1.2/ltx-v1.2-lora.safetensors',
-    'models/shared/ltx-2.5-22b-distilled/ltx-transformer.safetensors',
-    'models/shared/ltx-2.5-22b-distilled/ltx-vae.safetensors',
-    'models/shared/ltx-2.5-22b-distilled/ltx-prompt.safetensors',
-  ]
-  return (
-    typeof dir === 'string' &&
-    path.isAbsolute(dir) &&
-    required.every((file) => fs.existsSync(path.join(dir, file)))
-  )
+function checkEngine(dir, mode = 'repair') {
+  if (typeof dir !== 'string' || !path.isAbsolute(dir)) return false
+  const weights =
+    mode === 'upscale'
+      ? ['models/super-resolution/RealESRGAN_x2plus.pth']
+      : [
+          'models/ltx-v1.2/restorer.safetensors',
+          'models/ltx-v1.2/detector.safetensors',
+          'models/ltx-v1.2/detector.json',
+          'models/ltx-v1.2/ltx-v1.2-lora.safetensors',
+          'models/shared/ltx-2.5-22b-distilled/ltx-transformer.safetensors',
+          'models/shared/ltx-2.5-22b-distilled/ltx-vae.safetensors',
+          'models/shared/ltx-2.5-22b-distilled/ltx-prompt.safetensors',
+        ]
+  const required = ['python.exe', 'ffmpeg/ffmpeg.exe', 'ffmpeg/ffprobe.exe', ...weights]
+  try {
+    return required.every((file) =>
+      fs.statSync(path.join(dir, file), { throwIfNoEntry: false })?.isFile(),
+    )
+  } catch {
+    return false
+  }
 }
 function callWorker(engineDir, worker, config, report, register) {
   return new Promise((resolve, reject) => {
@@ -163,11 +171,12 @@ class Queue extends EventEmitter {
     return job
   }
   add(source, info) {
-    const { strength, sensitivity, manual = false } = this.store.settings()
+    const { strength, sensitivity, manual = false, defaultMode = 'repair' } = this.store.settings()
     const now = Date.now()
     const job = this.store.insert({
       ...info,
       sourceFps: info.fps,
+      mode: defaultMode,
       id: randomUUID(),
       source,
       name: path.basename(source),
@@ -222,10 +231,20 @@ class Queue extends EventEmitter {
     return copy
   }
   enqueue(ids) {
-    if (!checkEngine(this.store.settings().engineDir))
-      throw Error('请在设置中指定包含 Kiyo-LTX 模型的 Kukkiri 目录')
     const jobs = [...new Set(ids)].map((id) => this.require(id))
-    if (jobs.some((j) => j.manual && !j.rect)) throw Error('请先在预览画面上拖动框选修复范围')
+    const dir = this.store.settings().engineDir
+    for (const mode of new Set(jobs.map((j) => j.mode ?? 'repair'))) {
+      if (!checkEngine(dir, mode))
+        throw Error(
+          mode === 'upscale'
+            ? '请先配置 Real-ESRGAN x2plus 超分模型'
+            : '请在设置中指定包含 Kiyo-LTX 模型的 Kukkiri 目录',
+        )
+    }
+    if (jobs.some((j) => j.mode === 'upscale' && Math.max(j.width, j.height) > 4096))
+      throw Error('超分后每边不能超过 8192 像素')
+    if (jobs.some((j) => j.mode !== 'upscale' && j.manual && !j.rect))
+      throw Error('请先在预览画面上拖动框选修复范围')
     for (const job of jobs) {
       if (!['ready', 'cancelled', 'error'].includes(job.status)) continue
       this.tickets.set(job.id, { id: job.id, retries: 0, retryAt: 0 })
@@ -322,7 +341,7 @@ class Queue extends EventEmitter {
           this.wakeIn(ticket.retryAt - Date.now())
           break
         }
-        const installed = checkEngine(settings.engineDir)
+        const installed = checkEngine(settings.engineDir, job.mode)
         let validInput = false
         try {
           validInput = fs.statSync(job.source).isFile()
@@ -395,12 +414,16 @@ class Queue extends EventEmitter {
       const stem = path.parse(job.name).name.slice(0, 110)
       const output = path.join(
         outputDir,
-        stem + '.Luma-' + randomUUID().slice(0, 8) + (job.kind === 'video' ? '.mp4' : '.png'),
+        stem +
+          (job.mode === 'upscale' ? '.Luma-2x-' : '.Luma-') +
+          randomUUID().slice(0, 8) +
+          (job.kind === 'video' ? '.mp4' : '.png'),
       )
       if (fs.existsSync(output)) throw Error('输出文件已存在，请重试')
       const config = path.join(workspace, 'job.json')
       const settings = {
         ...job,
+        ...(job.mode === 'upscale' ? { rect: null, rects: [], manual: false } : {}),
         duration: job.clipDuration || 0,
         output,
         engineDir,

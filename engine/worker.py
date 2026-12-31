@@ -1,4 +1,4 @@
-"""Run one local Kiyo-LTX job. Only UTF-8 JSON lines go to stdout."""
+"""Run one local repair or upscaling job. Only UTF-8 JSON lines go to stdout."""
 from __future__ import annotations
 
 import errno
@@ -26,6 +26,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
     import luma_resources
+    import super_resolution as sr
 finally:
     sys.path.pop(0)
 
@@ -93,6 +94,7 @@ class Job:
     duration: float
     sensitivity: str
     gpu_memory: float
+    mode: str = "repair"
 
     @property
     def rect(self):
@@ -103,6 +105,10 @@ class Job:
         return self.engine / "models" / VERSION
 
     @property
+    def upscale_weights(self):
+        return self.engine / "models" / "super-resolution" / sr.WEIGHT_NAME
+
+    @property
     def ffmpeg(self):
         return self.engine / "ffmpeg" / "ffmpeg.exe"
 
@@ -111,6 +117,9 @@ class Job:
         if not isinstance(obj, dict) or obj.get("kind") not in ("image", "video"):
             raise JobError("任务类型应为图片或视频。")
         kind = obj["kind"]
+        mode = obj.get("mode", "repair")
+        if mode not in ("repair", "upscale"):
+            raise JobError("任务模式应为修复或超分。")
         paths = []
         for key in ("source", "output", "workspace", "engineDir"):
             value = obj.get(key)
@@ -126,9 +135,13 @@ class Job:
             raise JobError("图片请保存为 PNG，视频请保存为 MP4。")
         if not output.parent.is_dir() or not workspace.is_dir():
             raise JobError("输出目录或临时目录不存在。")
-        if not (engine / "python.exe").is_file() or not (engine / "models" / VERSION).is_dir():
+        if not (engine / "python.exe").is_file():
+            raise JobError("未找到本地 Python 运行环境。")
+        if mode == "repair" and not (engine / "models" / VERSION).is_dir():
             raise JobError("未找到 Kukkiri 运行环境或 Kiyo-LTX v1.2 模型。")
         values = obj.get("rects", [obj["rect"]] if obj.get("rect") is not None else [])
+        if mode == "upscale":
+            values = []  # Always process the entire frame, even if the UI retained repair boxes.
         if not isinstance(values, list) or len(values) > MAX_REGIONS:
             raise JobError(f"选区列表无效，最多支持 {MAX_REGIONS} 个选区。")
         rects = []
@@ -147,7 +160,7 @@ class Job:
                    number(obj.get("strength", 0.9), "修复强度", 0, 2),
                    number(obj.get("start", 0), "开始时间"),
                    number(obj.get("duration", 0), "片段时长"), sensitivity,
-                   number(obj.get("gpuMemory", 16), "显存预算", 0, 128))
+                   number(obj.get("gpuMemory", 16), "显存预算", 0, 128), mode)
 
 
 class Progress:
@@ -170,17 +183,23 @@ def configure(job, folder):
     os.environ.update(
         PATH=str(job.ffmpeg.parent) + os.pathsep + os.environ.get("PATH", ""),
         HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", OMP_NUM_THREADS="2",
-        KUKKIRI_WEIGHTS_ROOT=str(job.engine / "models"), KUKKIRI_LTX_MAP="1",
-        KUKKIRI_LOW_RAM="1", KUKKIRI_PIN_GB="0", KUKKIRI_LTX_COMPILE="0",
-        KUKKIRI_TEMP=str(folder), KUKKIRI_WORKER_PYTHON=str(job.engine / "python.exe"),
         TEMP=str(folder), TMP=str(folder), TMPDIR=str(folder),
     )
+    if job.mode == "repair":
+        os.environ.update(
+            KUKKIRI_WEIGHTS_ROOT=str(job.engine / "models"), KUKKIRI_LTX_MAP="1",
+            KUKKIRI_LOW_RAM="1", KUKKIRI_PIN_GB="0", KUKKIRI_LTX_COMPILE="0",
+            KUKKIRI_TEMP=str(folder), KUKKIRI_WORKER_PYTHON=str(job.engine / "python.exe"),
+        )
     tempfile.tempdir = str(folder)
 
 
 def startup_budget(job, status):
     limits = status["limits"]
-    minimum = limits["autoVideo" if job.kind == "video" and job.rect is None else "other"]
+    if job.mode == "upscale":
+        minimum = limits["upscale"]
+    else:
+        minimum = limits["autoVideo" if job.kind == "video" and job.rect is None else "other"]
     needed = (("ram", "可用物理内存", limits["ram"]),
               ("commit", "可提交内存", limits["commit"]),
               ("gpu", "可用显存", minimum))
@@ -207,6 +226,16 @@ def startup_budget(job, status):
 def prepare_gpu(job):
     # Check idle VRAM before importing torch so an already busy GPU is left alone.
     budget = startup_budget(job, luma_resources.snapshot())
+    if job.mode == "upscale":
+        import torch
+
+        if not torch.cuda.is_available():
+            raise JobError("Real-ESRGAN 无法使用 CUDA，请检查 NVIDIA 驱动。")
+        torch.set_num_threads(2)
+        # Tiling keeps memory bounded. Leave room for non-PyTorch CUDA allocations.
+        total = torch.cuda.get_device_properties(0).total_memory / 2**30
+        torch.cuda.set_per_process_memory_fraction(min(1.0, 0.85 * budget / total), device=0)
+        return budget
     auto_video = job.kind == "video" and job.rect is None
     os.environ["KUKKIRI_GPU_MEMORY_GB"] = f"{budget:.2f}"
     if budget < 10:
@@ -344,19 +373,87 @@ def restore_photo_patch(image, box, model, budget):
     return patch.crop((l-left, t-top, r-left, b-top))
 
 
+def upscale_size(size):
+    if min(size) < 1 or max(size) * 2 > sr.MAX_OUTPUT_EDGE:
+        raise JobError("2× 超分后宽和高都不能超过 8192 像素，请使用每边不超过 4096 像素的素材。")
+    return tuple(side * 2 for side in size)
+
+
+def hdr_image(image, path):
+    xmp = image.info.get("xmp", b"")
+    if any(tag in str(xmp).lower() for tag in ("hdrgm", "hdr-gain-map", "hdrgainmap", "hdr_gain_map")):
+        return True
+    cicp = image.info.get("cICP") or image.info.get("cicp")
+    if isinstance(cicp, (bytes, tuple, list)) and len(cicp) >= 2 and cicp[1] in (16, 18):
+        return True
+    if image.format == "PNG":
+        # Pillow may silently skip the PNG cICP chunk. Its transfer code precedes IDAT.
+        with path.open("rb") as stream:
+            stream.seek(8)
+            while len(chunk := stream.read(8)) == 8:
+                size, name = int.from_bytes(chunk[:4], "big"), chunk[4:]
+                if name in (b"IDAT", b"IEND"):
+                    break
+                if name == b"cICP" and size == 4:
+                    return stream.read(4)[1:2] in (b"\x10", b"\x12")
+                stream.seek(size + 4, os.SEEK_CUR)
+    return image.mode == "F" or image.format in ("HDR", "EXR")
+
+
+def load_upscaler(job, progress):
+    progress(6, "检查超分可用资源")
+    budget = prepare_gpu(job)
+    progress(9, "加载 Real-ESRGAN 2×")
+    try:
+        return sr.RealESRGAN(job.upscale_weights, tile=384 if budget < 4 else 512)
+    except Exception as exc:
+        raise JobError("无法加载 Real-ESRGAN 2×，请检查超分模型文件和 NVIDIA 驱动。") from exc
+
+
+def upscale_image(job, destination, image, alpha, profile, progress):
+    size = upscale_size(image.size)
+    model = load_upscaler(job, progress)
+    started = time.monotonic()
+
+    def advance(done, count):
+        eta = (time.monotonic() - started) * (count-done) / done
+        progress(12 + 80*done/count, f"整图超分 · 分块 {done} / {count}", eta=eta)
+
+    progress(12, "整图超分 2×")
+    result = Image.fromarray(model(np.asarray(image), advance))
+    del model
+    release_unused_gpu()
+    progress(94, "保存超分图片")
+    if alpha is not None:
+        result.putalpha(alpha.resize(size, Image.Resampling.LANCZOS))
+    result.save(destination, format="PNG", icc_profile=profile)
+    progress(99, "校验超分图片")
+    with Image.open(destination) as saved:
+        if saved.format != "PNG" or saved.size != size or saved.mode != ("RGBA" if alpha is not None else "RGB"):
+            raise JobError("超分图片尺寸或通道校验失败，已停止保存。")
+        saved.verify()
+
+
 def restore_image(job, destination, progress):
     from PIL import ImageChops
 
     progress(3, "读取图片")
     try:
         with Image.open(job.source) as original:
+            if job.mode == "upscale":
+                upscale_size(original.size)
+                if hdr_image(original, job.source):
+                    raise JobError("请先将 HDR 图片转换为 SDR，避免超分后出现色差。")
             if getattr(original, "is_animated", False):
                 raise JobError("请将动图导出为视频，或选择一张静态图片。")
             upright = ImageOps.exif_transpose(original)
             alpha = upright.convert("RGBA").getchannel("A") if upright.has_transparency_data else None
+            profile = upright.info.get("icc_profile") if upright.mode in ("RGB", "RGBA") else None
             image = upright.convert("RGB")
     except (UnidentifiedImageError, Image.DecompressionBombError, OSError) as exc:
         raise JobError("无法读取这张图片，请使用有效的 PNG、JPEG 或 WebP 静态图片。") from exc
+    if job.mode == "upscale":
+        return upscale_image(job, destination, image, alpha, profile, progress)
     regions = [(selected_box(rect, image.size), None) for rect in job.rects]
     progress(8, "检查显存和模型")
     budget = prepare_gpu(job)
@@ -401,8 +498,11 @@ def probe(job, path):
         data = json.loads(sp.check_output(args, timeout=30, creationflags=HIDDEN))
         v = next(s for s in data["streams"] if s["codec_type"] == "video"
                  and not s.get("disposition", {}).get("attached_pic"))
-        if v.get("color_transfer") in ("smpte2084", "arib-std-b67"):
-            raise JobError("请先将 HDR 视频转换为 SDR，避免修复后出现色差。")
+        hdr = ("dovi", "mastering display metadata", "hdr10+")
+        if v.get("color_transfer") in ("smpte2084", "arib-std-b67") or any(
+            tag in s.get("side_data_type", "").lower() for s in v.get("side_data_list", []) for tag in hdr
+        ):
+            raise JobError("请先将 HDR 视频转换为 SDR，避免处理后出现色差。")
         width, height = int(v["width"]), int(v["height"])
         angle = next((s["rotation"] for s in v.get("side_data_list", []) if "rotation" in s),
                      int(v.get("tags", {}).get("rotate", 0)))
@@ -557,6 +657,89 @@ def restore_regions(job, folder, boxes, size, original, base, budget, length, pr
     return expected, [*inputs, "-filter_complex", ";".join(combine), "-map", f"[bg{n}]"]
 
 
+@contextmanager
+def video_pipe(job, args, folder, *, reading):
+    """Stop our FFmpeg child on any upstream failure, including model OOM."""
+    stage = "解码" if reading else "编码"
+    cmd = [job.ffmpeg, "-v", "error", "-xerror", "-nostdin", "-n", "-filter_threads", "1", *args]
+    with tempfile.TemporaryFile(dir=folder) as errors:
+        process = sp.Popen(cmd, creationflags=HIDDEN, stderr=errors,
+                           stdin=sp.DEVNULL if reading else sp.PIPE,
+                           stdout=sp.PIPE if reading else sp.DEVNULL)
+        pipe = process.stdout if reading else process.stdin
+        try:
+            try:
+                yield pipe
+                pipe.close()
+                if process.wait() == 0:
+                    return
+            except BrokenPipeError:
+                if reading:
+                    # A write to the outer encoder pipe failed. Do not wait on a decoder
+                    # which may be blocked trying to supply more frames to the caller.
+                    raise
+                process.wait(timeout=15)
+            errors.seek(0)
+            detail = errors.read(4096).decode("utf-8", "replace").strip()
+            if memory_failure(RuntimeError(detail)) or process.returncode in (0xC0000017, 0xC000012D):
+                raise ResourceShortage(f"视频{stage}时系统内存不足，请等待可用资源恢复后重试。")
+            raise JobError(f"视频{stage}失败，请检查媒体文件及剩余磁盘空间。") from RuntimeError(detail)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            try:
+                pipe.close()
+            except BrokenPipeError:
+                pass
+
+
+def upscale_video(job, destination, info, length, original, audio, progress):
+    width, height = info.size
+    w, h = upscale_size(info.size)
+    # Both FFmpeg processes stream one RGB frame at a time. The original audio goes
+    # straight to the muxer, using the same trim as the decoder, without raw frame files.
+    decode = [*original, "-map", "0:V:0", "-an", "-vf", f"fps={info.rate}:start_time=0",
+              "-c:v", "rawvideo", "-threads", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]
+    encode = ["-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", f"{w}x{h}",
+              "-framerate", str(info.rate), "-i", "pipe:0"]
+    if info.audio:
+        encode += [*original, "-map", "0:v:0", "-map", "1:a?", *audio]
+    encode += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-threads", "3", "-preset", "veryfast",
+               "-tune", "zerolatency", "-crf", "16", "-movflags", "+faststart",
+               "-metadata", "comment=Real-ESRGAN x2plus", destination]
+    model = load_upscaler(job, progress)
+    count = max(1, round(length * info.rate))
+    progress(12, "逐帧超分 2×")
+    started = time.monotonic()
+    last_report = done = 0
+    frame_size = width * height * 3
+    with video_pipe(job, encode, destination.parent, reading=False) as sink, \
+            video_pipe(job, decode, destination.parent, reading=True) as source:
+        while data := source.read(frame_size):
+            if len(data) != frame_size:
+                raise JobError("视频帧数据不完整，已停止超分。")
+            frame = np.frombuffer(data, dtype=np.uint8).reshape(height, width, 3)
+            pixels = model(frame)
+            if pixels.shape != (h, w, 3) or pixels.dtype != np.uint8:
+                raise JobError("超分视频帧尺寸或通道不正确，已停止保存。")
+            sink.write(memoryview(pixels).cast("B"))
+            del frame, data, pixels
+            done += 1
+            now = time.monotonic()
+            if done == 1 or done == count or now-last_report >= 0.35:
+                fps = done / max(now-started, 0.001)
+                progress(12 + 84*min(done/count, 1), f"逐帧超分 · {done} 帧",
+                         fps=fps, eta=max(0, count-done)/fps)
+                last_report = now
+        progress(97, "封装超分视频和音轨")
+    del model
+    release_unused_gpu()
+    if done == 0:
+        raise JobError("片段没有可供超分的画面，请检查视频或增加时长。")
+    return done
+
+
 def restore_video(job, destination, progress, initial_budget=None):
     progress(2, "读取视频信息")
     info = probe(job, job.source)
@@ -577,7 +760,9 @@ def restore_video(job, destination, progress, initial_budget=None):
     audio = ["-c:a", "copy"] if keep else ["-c:a", "aac", "-b:a", "192k"]
     metadata = ["-movflags", "+faststart", "-metadata", "comment=AI-generated regions | Kiyo-LTX v1.2"]
     expected = None
-    if boxes:
+    if job.mode == "upscale":
+        expected = upscale_video(job, destination, info, length, original, audio, progress)
+    elif boxes:
         expected, layers = restore_regions(job, d, boxes, info.size, original, base,
                                            initial_budget or job.gpu_memory, length, progress)
         transcode(job, [*original, *layers, "-map", "0:a?", *h264, "-preset", "fast", "-crf", "16",
@@ -599,6 +784,9 @@ def restore_video(job, destination, progress, initial_budget=None):
                         *audio, *metadata, destination], progress, "保留原声音轨", 95, 98, length)
     progress(99, "校验输出视频")
     result = probe(job, destination)
+    if job.mode == "upscale" and (result.size != upscale_size(info.size) or result.rate != info.rate
+                                  or abs(result.frames - length*info.rate) > 1.5):
+        raise JobError("超分视频的尺寸、帧率或时长不匹配，已停止保存。")
     if (expected and result.frames != expected) or abs(result.duration-length) > max(0.2, 2/float(info.rate)):
         raise JobError("合成后视频帧数或时长与原片不符，已停止保存。")
     if len(result.audio) != len(info.audio):
@@ -667,11 +855,14 @@ def publish(source, output):
 
 
 def run(job, progress):
-    from kukkiri import weights
-
     progress(1, "检查启动资源")
-    if weights.missing(job.weights, VERSION):
-        raise JobError("本地模型文件不完整，请检查 Kukkiri 的 models 文件夹。")
+    if job.mode == "upscale":
+        if not job.upscale_weights.is_file():
+            raise JobError(f"缺少本地超分模型 {sr.WEIGHT_NAME}，请检查 models/super-resolution 文件夹。")
+    else:
+        from kukkiri import weights
+        if weights.missing(job.weights, VERSION):
+            raise JobError("本地模型文件不完整，请检查 Kukkiri 的 models 文件夹。")
     if job.kind == "video" and not (job.ffmpeg.is_file() and job.ffmpeg.with_name("ffprobe.exe").is_file()):
         raise JobError("找不到 FFmpeg 或 FFprobe，请检查本地安装。")
     # No crop extraction, image expansion or model initialization until this check passes.
@@ -688,7 +879,7 @@ def run(job, progress):
         if not result.is_file() or not result.stat().st_size:
             raise JobError("未能生成有效文件。")
         publish(result, job.output)
-    progress(100, "修复完成", eta=0)
+    progress(100, "超分完成" if job.mode == "upscale" else "修复完成", eta=0)
 
 
 def error_message(exc):
@@ -705,7 +896,7 @@ def error_message(exc):
     detail = str(exc).lower()
     if "no space" in detail or "not enough disk" in detail:
         return "临时目录或输出目录磁盘空间不足。"
-    return f"修复失败，请检查媒体文件及 Kukkiri 环境。{type(exc).__name__} {str(exc)[:180]}"
+    return f"处理失败，请检查媒体文件及本地运行环境。{type(exc).__name__} {str(exc)[:180]}"
 
 
 def memory_failure(exc):

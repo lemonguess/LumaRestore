@@ -49,7 +49,13 @@ function copy(source, target) {
 if (!inspect(electron)?.isFile()) {
   throw new Error('未找到本地 Electron Windows 发行包')
 }
-for (const file of ['dist/index.html', main, 'engine/worker.py', 'engine/luma_resources.py']) {
+for (const file of [
+  'dist/index.html',
+  main,
+  'engine/worker.py',
+  'engine/luma_resources.py',
+  'engine/super_resolution.py',
+]) {
   if (!inspect(path.join(root, file))?.isFile()) throw new Error('缺少打包文件 ' + file)
 }
 for (const dir of [root, release, portable, resources]) ensureDirectory(dir)
@@ -73,7 +79,7 @@ for (const file of fs.readdirSync(path.join(root, 'desktop'), { withFileTypes: t
     copy(path.join(root, 'desktop', file.name), path.join(stage, 'desktop', file.name))
   }
 }
-for (const script of ['worker.py', 'luma_resources.py']) {
+for (const script of ['worker.py', 'luma_resources.py', 'super_resolution.py']) {
   copy(path.join(root, 'engine', script), path.join(stage, 'engine', script))
 }
 const notices = ['react', 'react-dom', 'scheduler', 'lucide-react'].map((dependency) => {

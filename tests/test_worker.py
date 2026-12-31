@@ -336,7 +336,7 @@ except worker.ResourceShortage as e:
         self.assertEqual(len(proc.stdout.splitlines()), 1)
         status = json.loads(proc.stdout)
         self.assertEqual(set(status), {"ram", "commit", "gpu", "limits"})
-        self.assertEqual(status["limits"], {"ram": 6, "commit": 6, "autoVideo": 8, "other": 5.4})
+        self.assertEqual(status["limits"], {"ram": 6, "commit": 6, "autoVideo": 8, "other": 5.4, "upscale": 3})
         for key in ("ram", "commit", "gpu"):
             if status[key] is not None:
                 self.assertTrue(0 <= status[key]["free"] <= status[key]["total"])

@@ -10,7 +10,7 @@ import subprocess
 
 
 # All memory quantities are GiB. Compare raw values, never a rounded display string.
-LIMITS = {"ram": 6, "commit": 6, "autoVideo": 8, "other": 5.4}
+LIMITS = {"ram": 6, "commit": 6, "autoVideo": 8, "other": 5.4, "upscale": 3}
 
 
 class MemoryStatus(ctypes.Structure):

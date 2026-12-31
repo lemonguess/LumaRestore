@@ -24,11 +24,18 @@ const engineFiles = [
 const video = { kind: 'video', width: 640, height: 360, duration: 10, fps: 24 }
 const photo = { kind: 'image', width: 400, height: 300, duration: 0, fps: 0 }
 
+function installUpscale(settings) {
+  const model = path.join(settings.engineDir, 'models/super-resolution/RealESRGAN_x2plus.pth')
+  fs.mkdirSync(path.dirname(model), { recursive: true })
+  fs.writeFileSync(model, 'fixture', { flag: 'wx' })
+  return model
+}
+
 const enough = {
   gpu: { free: 24, total: 24 },
   ram: { free: 28, total: 32 },
   commit: { free: 60, total: 64 },
-  limits: { ram: 6, commit: 6, autoVideo: 8, other: 5.4 },
+  limits: { ram: 6, commit: 6, autoVideo: 8, other: 5.4, upscale: 3 },
 }
 function setup(t, options = {}) {
   const root = fs.mkdtempSync(path.join(__dirname, '.queue-test-'))
@@ -37,6 +44,7 @@ function setup(t, options = {}) {
     outputDir: path.join(root, '导出'),
     workspaceDir: path.join(root, '工作区'),
     retentionDays: 0,
+    defaultMode: 'repair',
     manual: false,
     gpuMemory: 16,
     strength: 0.9,
@@ -108,6 +116,176 @@ async function until(condition) {
     await new Promise((resolve) => setTimeout(resolve, 10))
   }
 }
+
+test('the default mode affects new imports only and invalid modes leave tasks unchanged', (t) => {
+  const { store, queue, add } = setup(t)
+  const original = add()
+  assert.equal(original.mode, 'repair')
+  store.configure({ defaultMode: 'upscale' })
+  const image = add('放大.png', photo)
+  assert.equal(image.mode, 'upscale')
+  assert.equal(store.get(original.id).mode, 'repair')
+  assert.equal(queue.duplicate(original.id).mode, 'repair')
+  assert.throws(() => store.configure({ defaultMode: 'invalid' }), /模式/)
+  assert.throws(() => queue.edit(image.id, { mode: 'invalid', strength: 1 }), /模式/)
+  assert.deepEqual(store.get(image.id), image)
+  assert.equal(queue.edit(image.id, { mode: 'repair' }).mode, 'repair')
+  assert.equal(store.settings().defaultMode, 'upscale')
+})
+
+test('mixed batches validate both models before queueing and each mode can run independently', async (t) => {
+  const { settings, store, queue, add, calls, invoked } = setup(t)
+  const repair = add()
+  const upscale = queue.edit(add('照片.png', photo).id, { mode: 'upscale' })
+  assert.equal(checkEngine(settings.engineDir, 'upscale'), false)
+  assert.throws(() => queue.enqueue([repair.id, upscale.id]), /Real-ESRGAN/)
+  assert.deepEqual(
+    store.all().map((job) => job.status),
+    ['ready', 'ready'],
+  )
+  assert.equal(queue.tickets.size, 0)
+  const model = installUpscale(settings)
+  assert.equal(checkEngine(settings.engineDir, 'upscale'), true)
+  queue.pause(true)
+  queue.enqueue([upscale.id, repair.id])
+  fs.unlinkSync(model)
+  fs.mkdirSync(model)
+  assert.equal(checkEngine(settings.engineDir, 'upscale'), false)
+  queue.pause(false)
+  const first = await invoked(0)
+  assert.equal(store.get(upscale.id).status, 'error')
+  assert.equal(first.job.id, repair.id)
+  first.finish()
+  await nextTurn()
+  fs.rmdirSync(model)
+  installUpscale(settings)
+  fs.unlinkSync(path.join(settings.engineDir, engineFiles[0]))
+  assert.equal(checkEngine(settings.engineDir, 'repair'), false)
+  assert.equal(checkEngine(settings.engineDir, 'upscale'), true)
+  queue.enqueue([upscale.id])
+  const second = await invoked(1)
+  assert.equal(second.job.id, upscale.id)
+  assert.equal(second.job.gpuMemory, 4.4)
+  second.finish()
+  await nextTurn()
+  assert.equal(store.get(upscale.id).status, 'done')
+  assert.equal(calls.length, 2)
+})
+
+test('2x upscaling accepts 4096px inputs and rejects either oversized edge before enqueue', (t) => {
+  const { settings, store, queue, add, calls } = setup(t)
+  installUpscale(settings)
+  store.configure({ defaultMode: 'upscale', manual: true })
+  const edge = add('边界.png', { ...photo, width: 4096, height: 4096 })
+  const wide = add('超宽.png', { ...photo, width: 4097 })
+  const tall = add('超高.mp4', { ...video, height: 4097 })
+  queue.pause(true)
+  for (const oversized of [wide, tall]) {
+    assert.throws(() => queue.enqueue([edge.id, oversized.id]), /8192/)
+    assert.equal(store.get(edge.id).status, 'ready')
+    assert.equal(store.get(oversized.id).status, 'ready')
+    assert.equal(queue.tickets.size, 0)
+  }
+  queue.enqueue([edge.id])
+  assert.equal(store.get(edge.id).status, 'queued')
+  assert.equal(calls.length, 0)
+})
+
+test('GPU thresholds follow the selected mode for mixed jobs and wait without starting a worker', async (t) => {
+  let free = 2.99
+  const { settings, store, queue, add, calls, invoked } = setup(t, {
+    readResources: async () => ({ ...enough, gpu: { free, total: 24 } }),
+  })
+  installUpscale(settings)
+  const upscale = queue.edit(add('放大.png', photo).id, { mode: 'upscale', manual: true })
+  const repair = add()
+  queue.enqueue([upscale.id, repair.id])
+  await until(() => store.get(upscale.id).waitReason === 'resources')
+  assert.match(store.get(upscale.id).stage, /显存/)
+  assert.equal(calls.length, 0)
+  assert.equal(fs.existsSync(settings.workspaceDir), false)
+  free = 3
+  await queue.pump()
+  const image = await invoked(0)
+  assert.equal(image.job.mode, 'upscale')
+  assert.equal(image.job.gpuMemory, 2.4)
+  assert.match(image.job.output, /\.Luma-2x-[\da-f]+\.png$/)
+  free = 7.99
+  image.finish()
+  await until(() => store.get(repair.id).waitReason === 'resources')
+  assert.equal(calls.length, 1)
+  free = 8
+  await queue.pump()
+  const movie = await invoked(1)
+  assert.equal(movie.job.mode, 'repair')
+  assert.equal(store.get(repair.id).waitReason, null)
+  movie.finish()
+  await nextTurn()
+})
+
+test('parallel upscale and automatic video repair fit an 11 GiB GPU pool including both contexts', async (t) => {
+  const free = 11
+  const { settings, store, queue, add, invoked } = setup(t, {
+    readResources: async () => ({ ...enough, gpu: { free, total: 24 } }),
+  })
+  installUpscale(settings)
+  store.configure({ concurrency: 2 })
+  const upscale = queue.edit(add('超分.png', photo).id, { mode: 'upscale' })
+  const automatic = add()
+  queue.enqueue([upscale.id, automatic.id])
+  const first = await invoked(0)
+  const second = await invoked(1)
+  assert.equal(queue.running.size, 2)
+  assert.equal(first.job.mode, 'upscale')
+  assert.equal(second.job.mode, 'repair')
+  assert.equal(second.job.rect, null)
+  assert.equal(first.job.gpuMemory, 2.4)
+  assert.ok(second.job.gpuMemory >= enough.limits.autoVideo - 0.6)
+  assert.ok(first.job.gpuMemory + second.job.gpuMemory + 2 * 0.6 <= free + 1e-8)
+  first.finish()
+  second.finish()
+  await nextTurn()
+})
+
+test('upscaling a clip ignores repair boxes in the worker but retains them for future repairs', async (t) => {
+  const { settings, store, queue, add, invoked } = setup(t)
+  installUpscale(settings)
+  store.configure({ concurrency: 2 })
+  const rects = [
+    { x: 0.1, y: 0.2, w: 0.2, h: 0.3 },
+    { x: 0.5, y: 0.4, w: 0.3, h: 0.2 },
+  ]
+  const task = queue.edit(add().id, { manual: true, rects, start: 2, clipDuration: 4 })
+  queue.edit(task.id, { mode: 'upscale' })
+  const repair = add('原图.png', photo)
+  queue.enqueue([task.id, repair.id])
+  const first = await invoked(0)
+  const second = await invoked(1)
+  assert.equal(queue.running.size, 2)
+  assert.equal(first.job.mode, 'upscale')
+  assert.equal(second.job.mode, 'repair')
+  assert.notEqual(first.job.workspace, second.job.workspace)
+  assert.deepEqual([first.job.start, first.job.duration], [2, 4])
+  assert.equal(first.job.manual, false)
+  assert.equal(first.job.rect, null)
+  assert.deepEqual(first.job.rects, [])
+  assert.match(first.job.output, /\.Luma-2x-[\da-f]+\.mp4$/)
+  assert.deepEqual(store.get(task.id).rects, rects)
+  first.finish()
+  second.finish()
+  await nextTurn()
+  const copy = queue.duplicate(task.id)
+  assert.equal(copy.mode, 'upscale')
+  queue.edit(copy.id, { mode: 'repair' })
+  queue.enqueue([copy.id])
+  const restored = await invoked(2)
+  assert.equal(restored.job.mode, 'repair')
+  assert.equal(restored.job.manual, true)
+  assert.deepEqual(restored.job.rect, rects[0])
+  assert.deepEqual(restored.job.rects, rects)
+  restored.finish()
+  await nextTurn()
+})
 
 test('FIFO order uses submission time, waits without a workspace, and probes again for every task', async (t) => {
   let sample = { ...enough, commit: { free: 1, total: 64 } }

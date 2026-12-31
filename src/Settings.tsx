@@ -162,6 +162,9 @@ export function Settings({
               </div>
             ))}
           </div>
+          <p className="explain">
+            超分模型放在引擎目录下的 models/super-resolution/RealESRGAN_x2plus.pth
+          </p>
           <h4>任务队列</h4>
           <div className="sheet">
             <div className="dir concurrency">
@@ -215,6 +218,19 @@ export function Settings({
           </p>
           <h4>新任务默认值</h4>
           <div className="sheet defaults">
+            <div className="budget default-mode">
+              处理模式
+              <select
+                aria-label="新任务处理模式"
+                value={data.defaultMode}
+                onChange={(e) =>
+                  set({ ...data, defaultMode: e.target.value === 'upscale' ? 'upscale' : 'repair' })
+                }
+              >
+                <option value="repair">局部修复</option>
+                <option value="upscale">超分放大 2×</option>
+              </select>
+            </div>
             <div>
               <Strength value={data.strength} onChange={(strength) => set({ ...data, strength })} />
             </div>

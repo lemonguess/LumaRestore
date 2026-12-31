@@ -54,7 +54,7 @@ function engineLocation() {
     path.join(base, '../../../LTX-Repair/kukkiri'),
     path.join(app.getPath('home'), 'AppData/Local/Programs/kukkiri'),
   ]
-  return options.find(checkEngine) || options[1]
+  return options.find((dir) => checkEngine(dir) || checkEngine(dir, 'upscale')) || options[1]
 }
 function serve(store, media) {
   protocol.handle('luma', async (request) => {
@@ -93,6 +93,7 @@ async function openStudio({
     workspaceDir: path.join(base, 'Workspace'),
     retentionDays: 0,
     concurrency: 1,
+    defaultMode: 'repair',
     manual: false,
     strength: 0.9,
     sensitivity: 'normal',
@@ -137,6 +138,7 @@ async function openStudio({
       settings,
       paused: queue.paused,
       engineReady: checkEngine(settings.engineDir),
+      upscaleReady: checkEngine(settings.engineDir, 'upscale'),
     }
   }
   let publishTimer
@@ -189,7 +191,7 @@ async function openStudio({
   let pendingProbe = null
   channel('resources', () => {
     const { engineDir } = store.settings()
-    if (!checkEngine(engineDir)) return null
+    if (!checkEngine(engineDir) && !checkEngine(engineDir, 'upscale')) return null
     if (pendingProbe?.engineDir === engineDir) return pendingProbe.result
     const result = readResources(engineDir).finally(() => {
       if (pendingProbe?.result === result) pendingProbe = null
@@ -217,8 +219,8 @@ async function openStudio({
     })
     const dir = filePaths[0]
     if (!dir) return null
-    if (key === 'engineDir' && !checkEngine(dir))
-      throw Error('该文件夹没有完整的 Kukkiri 运行环境和 Kiyo-LTX v1.2 权重')
+    if (key === 'engineDir' && !checkEngine(dir) && !checkEngine(dir, 'upscale'))
+      throw Error('请指定含 Python、FFmpeg 及 Kiyo-LTX 或 Real-ESRGAN 权重的引擎目录')
     allowed.get(key).add(dir)
     return dir
   })
@@ -289,7 +291,7 @@ async function openStudio({
       event.preventDefault()
       const action = dialog.showMessageBoxSync(win, {
         type: 'question',
-        message: '停止所有正在运行的修复并退出？',
+        message: '停止所有运行中的任务并退出？',
         detail: '队列中的素材会保留，重新打开后可再次开始。',
         buttons: ['继续处理', '停止并退出'],
         cancelId: 0,

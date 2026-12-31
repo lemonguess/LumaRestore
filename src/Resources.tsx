@@ -19,6 +19,7 @@ export function useResources(
   engineDir: string | undefined,
   autoVideo: boolean,
   failedAt: number | undefined,
+  upscale: boolean,
 ) {
   const [data, update] = useState<Resources | null>(null)
   const [pending, setPending] = useState(false)
@@ -47,7 +48,9 @@ export function useResources(
     ? (['gpu', 'ram', 'commit'] as Metric[]).map((key) => {
         const counter = data[key]
         const minimum =
-          key === 'gpu' ? data.limits[autoVideo ? 'autoVideo' : 'other'] : data.limits[key]
+          key === 'gpu'
+            ? data.limits[upscale ? 'upscale' : autoVideo ? 'autoVideo' : 'other']
+            : data.limits[key]
         const [label, description] = descriptions[key]
         return {
           key,
@@ -189,8 +192,8 @@ export function ResourceMessage({ reading, job }: { reading: Reading; job: Job }
         previous && (
           <p className={missing ? 'warn' : 'recovered'} title={history}>
             {missing
-              ? '上次修复时资源不足，暂时无法核实全部余量。'
-              : '上次修复时资源不足，当前已满足启动要求，可以重试。'}
+              ? '上次处理时资源不足，暂时无法核实全部余量。'
+              : '上次处理时资源不足，当前已满足启动要求，可以重试。'}
           </p>
         )
       )}

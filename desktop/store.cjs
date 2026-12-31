@@ -12,6 +12,8 @@ const ACTIVE = new Set(['running', 'queued'])
 const VALID_UID = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/
 
 function validate(settings) {
+  if ('defaultMode' in settings && !['repair', 'upscale'].includes(settings.defaultMode))
+    throw new Error('无效的默认处理模式')
   if ('manual' in settings && typeof settings.manual !== 'boolean') throw new Error('修复范围无效')
   if (!Number.isInteger(settings.concurrency) || settings.concurrency < 1 || settings.concurrency > 4) {
     throw new RangeError('任务并发数必须是 1 到 4 之间的整数')

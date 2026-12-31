@@ -31,6 +31,7 @@ import {
   ChevronDown,
 } from 'lucide-react'
 import Viewer from './Viewer'
+import { ModePicker, UpscalePanel } from './ModePanel'
 import { useResources, ResourcePanel, ResourceMessage } from './Resources'
 import { Settings, SensitivityPicker, Strength } from './Settings'
 import {
@@ -113,17 +114,23 @@ function App() {
   const currentFilter = filters.find((f) => f.id === filter) ?? filters[0]
   const list = jobs.filter(currentFilter.match)
   const job = list.find((j) => j.id === selected) ?? list[0]
-  const wantDraw = job ? job.manual || !!job.rect : state?.settings.manual
+  const mode = job ? (job.mode ?? 'repair') : (state?.settings.defaultMode ?? 'repair')
+  const upscale = mode === 'upscale'
+  const wantDraw = !upscale && (job ? job.manual || !!job.rect : state?.settings.manual)
   const drawing = !!job && !!wantDraw && editable(job)
   const reading = useResources(
     state?.settings.engineDir,
     (job ? job.kind === 'video' : filter !== 'image') && !wantDraw,
     job?.status === 'error' ? job.finishedAt : undefined,
+    upscale,
   )
   const processing = jobs.filter(busy)
   const running = processing.filter((j) => j.status === 'running').length
   const waiting = processing.filter((j) => j.waitReason === 'resources').length
-  const ready = list.filter((j) => j.status === 'ready' && (!j.manual || j.rect))
+  const tooLarge = (j: Job) => j.mode === 'upscale' && Math.max(j.width, j.height) > 4096
+  const ready = list.filter(
+    (j) => j.status === 'ready' && (j.mode === 'upscale' ? !tooLarge(j) : !j.manual || j.rect),
+  )
   async function handle<T>(promise: Promise<T>) {
     try {
       return await promise
@@ -149,7 +156,17 @@ function App() {
     if (job) void handle(api.edit(job.id, patch))
   }
   function queue(ids: string[]) {
-    if (!state?.engineReady) {
+    if (!state) return
+    const requested = new Set(ids)
+    const missing = jobs.find(
+      (j) => requested.has(j.id) && !(j.mode === 'upscale' ? state.upscaleReady : state.engineReady),
+    )
+    if (missing) {
+      notify(
+        missing.mode === 'upscale'
+          ? '请先配置 Real-ESRGAN x2plus 超分模型'
+          : '请先配置 Kiyo-LTX 修复模型',
+      )
       settings(true)
       return
     }
@@ -191,6 +208,7 @@ function App() {
     done = job?.status === 'done',
     failed = job?.status === 'error'
   const prefs = state.settings
+  const modelReady = upscale ? state.upscaleReady : state.engineReady
   const destination = job?.output
     ? job.output.slice(0, Math.max(job.output.lastIndexOf('/'), job.output.lastIndexOf('\\')))
     : prefs.outputDir
@@ -231,7 +249,7 @@ function App() {
         <nav>
           {filters.map((f, i) => (
             <div key={f.id}>
-              {(i === 0 || i === 3) && <h5>{i === 0 ? '媒体库' : '修复队列'}</h5>}
+              {(i === 0 || i === 3) && <h5>{i === 0 ? '媒体库' : '任务队列'}</h5>}
               <button className={filter === f.id ? 'nav on' : 'nav'} onClick={() => changeFilter(f.id)}>
                 <f.icon />
                 {f.label}
@@ -243,7 +261,7 @@ function App() {
         <div className="sidebottom">
           <ResourcePanel
             reading={reading}
-            installed={state.engineReady}
+            installed={modelReady}
             running={running > 0}
             waiting={waiting > 0 && !state.paused}
           />
@@ -262,7 +280,7 @@ function App() {
           <button className="icon" onClick={() => collapse(!collapsed)} title="切换侧边栏">
             <PanelLeft />
           </button>
-          <h2>{filter === 'all' ? '修复工作台' : currentFilter.label}</h2>
+          <h2>{filter === 'all' ? '处理工作台' : currentFilter.label}</h2>
           <div className="spacer" />
           <button className="queue-summary" title="设置任务并发数" onClick={() => settings(true)}>
             <Layers3 size={15} />
@@ -339,7 +357,7 @@ function App() {
                       <Layers3 />
                     </div>
                     <div>
-                      <strong>{jobs.length ? '当前分类暂无素材' : '拖入照片或影片，开始修复'}</strong>
+                      <strong>{jobs.length ? '当前分类暂无素材' : '拖入照片或影片，开始处理'}</strong>
                       <p>支持多选 · JPG、PNG、WebP、MP4、MOV、MKV 等</p>
                     </div>
                     <ChevronRight size={16} />
@@ -360,6 +378,7 @@ function App() {
                         <div className="file">
                           <strong title={row.source}>{row.name}</strong>
                           <small>
+                            {row.mode === 'upscale' && '超分 2× · '}
                             {row.kind === 'video' ? seconds(row.duration) + ' · ' : ''}
                             {row.width} × {row.height} · {size(row.bytes)}
                           </small>
@@ -382,13 +401,18 @@ function App() {
                           ) : (
                             <>
                               <i />
-                              {row.status === 'ready' && row.manual && !row.rect
-                                ? '待框选'
-                                : row.status === 'queued' && state.paused
-                                  ? '已暂停'
-                                  : row.waitReason === 'resources'
-                                    ? '等待资源'
-                                    : statusName[row.status]}
+                              {row.status === 'ready' && tooLarge(row)
+                                ? '超出尺寸限制'
+                                : row.status === 'ready' &&
+                                    row.mode !== 'upscale' &&
+                                    row.manual &&
+                                    !row.rect
+                                  ? '待框选'
+                                  : row.status === 'queued' && state.paused
+                                    ? '已暂停'
+                                    : row.waitReason === 'resources'
+                                      ? '等待资源'
+                                      : statusName[row.status]}
                             </>
                           )}
                         </div>
@@ -423,7 +447,7 @@ function App() {
           <section className="inspector glass">
             <div className="inshead">
               <SlidersHorizontal size={17} />
-              <h3>修复设置</h3>
+              <h3>{job ? '处理设置' : '新任务默认模式'}</h3>
               <span className="spacer" />
               <button
                 className="icon"
@@ -431,6 +455,7 @@ function App() {
                 disabled={!job || !editable(job)}
                 onClick={() => {
                   edit({
+                    mode: prefs.defaultMode,
                     manual: prefs.manual,
                     rect: null,
                     strength: prefs.strength,
@@ -444,60 +469,75 @@ function App() {
               </button>
             </div>
             <div className="inscontent">
-              <div className="model">
-                <div className="modelmark">
-                  <Sparkles />
-                </div>
-                <div>
-                  <strong>
-                    Kiyo-LTX <small>v1.2</small>
-                  </strong>
-                  <p>LTX-2.5 · 本地推理</p>
-                </div>
-              </div>
-              <div className="rule" />
-              <label>修复范围</label>
-              <div className="seg mode">
-                <button
-                  className={!wantDraw ? 'on' : ''}
-                  disabled={!job || !editable(job)}
-                  onClick={() => {
-                    edit({ manual: false, rect: null })
-                  }}
-                >
-                  <ScanLine />
-                  自动检测
-                </button>
-                <button
-                  disabled={!job || !editable(job)}
-                  onClick={() => edit({ manual: true })}
-                  className={wantDraw ? 'on' : ''}
-                >
-                  <SquareDashed />
-                  手动画框
-                </button>
-              </div>
-              <p className="note">
-                {wantDraw
-                  ? job?.rect
-                    ? '拖动选区可移动，拖动角点可缩放。'
-                    : '在空白处拖动以添加选区，每项最多 8 个。'
-                  : '识别局部马赛克，保留周围画面。'}
-              </p>
-              <Strength
-                key={job?.id || 'default'}
-                disabled={!job || !editable(job)}
-                value={job?.strength ?? prefs.strength}
-                onChange={(strength) => edit({ strength })}
+              <ModePicker
+                disabled={!!job && !editable(job)}
+                mode={mode}
+                onChange={(value) =>
+                  job
+                    ? edit({ mode: value })
+                    : void handle(api.configure({ ...prefs, defaultMode: value }))
+                }
               />
-              {!wantDraw && (
+              {upscale ? (
+                <UpscalePanel job={job} ready={state.upscaleReady} configure={() => settings(true)} />
+              ) : (
                 <>
-                  <label>检测灵敏度</label>
-                  <SensitivityPicker
+                  <div className="model">
+                    <div className="modelmark">
+                      <Sparkles />
+                    </div>
+                    <div>
+                      <strong>
+                        Kiyo-LTX <small>v1.2</small>
+                      </strong>
+                      <p>LTX-2.5 · 本地推理</p>
+                    </div>
+                  </div>
+                  <div className="rule" />
+                  <label>修复范围</label>
+                  <div className="seg mode">
+                    <button
+                      className={!wantDraw ? 'on' : ''}
+                      disabled={!job || !editable(job)}
+                      onClick={() => {
+                        edit({ manual: false, rect: null })
+                      }}
+                    >
+                      <ScanLine />
+                      自动检测
+                    </button>
+                    <button
+                      disabled={!job || !editable(job)}
+                      onClick={() => edit({ manual: true })}
+                      className={wantDraw ? 'on' : ''}
+                    >
+                      <SquareDashed />
+                      手动画框
+                    </button>
+                  </div>
+                  <p className="note">
+                    {wantDraw
+                      ? job?.rect
+                        ? '拖动选区可移动，拖动角点可缩放。'
+                        : '在空白处拖动以添加选区，每项最多 8 个。'
+                      : '识别局部马赛克，保留周围画面。'}
+                  </p>
+                  <Strength
+                    key={job?.id || 'default'}
                     disabled={!job || !editable(job)}
-                    value={job?.sensitivity ?? prefs.sensitivity}
-                    onChange={(sensitivity) => edit({ sensitivity })}
+                    value={job?.strength ?? prefs.strength}
+                    onChange={(strength) => edit({ strength })}
                   />
+                  {!wantDraw && (
+                    <>
+                      <label>检测灵敏度</label>
+                      <SensitivityPicker
+                        disabled={!job || !editable(job)}
+                        value={job?.sensitivity ?? prefs.sensitivity}
+                        onChange={(sensitivity) => edit({ sensitivity })}
+                      />
+                    </>
+                  )}
                 </>
               )}
               {range && (
@@ -523,7 +563,7 @@ function App() {
                       className="soft"
                       onClick={() => edit({ clipDuration: Math.min(5, job.duration - job.start) })}
                     >
-                      试修 5 秒
+                      {upscale ? '试跑 5 秒' : '试修 5 秒'}
                     </button>
                   </div>
                   <p className="note">
@@ -590,14 +630,14 @@ function App() {
               {done && (
                 <button className="link again" onClick={copy}>
                   <Copy />
-                  新建副本再次修复
+                  新建副本再次处理
                 </button>
               )}
               <button
                 className="primary run"
-                disabled={!active && !done && drawing && !job?.rect}
+                disabled={!active && !done && !!job && ((drawing && !job.rect) || tooLarge(job))}
                 onClick={() => {
-                  if (!state.engineReady && !done && !active) {
+                  if (!modelReady && !done && !active) {
                     settings(true)
                     return
                   }
@@ -620,7 +660,7 @@ function App() {
                     <X />
                     取消任务
                   </>
-                ) : !state.engineReady ? (
+                ) : !modelReady ? (
                   <>
                     <Settings2 />
                     配置引擎
@@ -633,16 +673,22 @@ function App() {
                 ) : failed ? (
                   <>
                     <RotateCcw />
-                    重试修复
+                    {upscale ? '重试超分' : '重试修复'}
                   </>
                 ) : (
                   <>
                     <Sparkles />
-                    {processing.length || reading.low.length ? '加入队列' : '开始修复'}
+                    {processing.length || reading.low.length
+                      ? '加入队列'
+                      : upscale
+                        ? '开始超分'
+                        : '开始修复'}
                   </>
                 )}
               </button>
-              <p className="legal">AI 补全仅供参考，原文件保持不变</p>
+              <p className="legal">
+                {upscale ? 'AI 增强细节仅供参考，保留原文件' : 'AI 补全仅供参考，原文件保持不变'}
+              </p>
             </div>
           </section>
         </div>
