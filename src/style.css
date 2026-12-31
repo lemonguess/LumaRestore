@@ -651,29 +651,7 @@ header h2 {
 }
 .rect {
   position: absolute;
-  border: 2px solid #68e6ff;
-  box-shadow: 0 0 0 5000px #07143244;
   pointer-events: none;
-}
-.rect i {
-  position: absolute;
-  width: 8px;
-  height: 8px;
-  border-radius: 2px;
-  background: white;
-  box-shadow: 0 1px 4px #0004;
-}
-.rect i:nth-child(odd) {
-  left: -5px;
-}
-.rect i:nth-child(even) {
-  right: -5px;
-}
-.rect i:nth-child(-n + 2) {
-  top: -5px;
-}
-.rect i:nth-child(n + 3) {
-  bottom: -5px;
 }
 .lost,
 .viewerhint,
@@ -1017,6 +995,49 @@ label {
 }
 .destination div {
   min-width: 0;
+}
+.queue-summary {
+  padding: 5px 10px;
+  color: #566984;
+  font-size: 12px;
+  border-radius: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.queue-summary span {
+  color: #965b17;
+}
+.queue-summary:hover {
+  background: #fff9;
+}
+.queue-note {
+  background: #e8f1ff;
+  color: #32598d;
+  border-radius: 12px;
+  margin-bottom: 12px;
+  padding: 11px 12px;
+  font-size: 12px;
+}
+.queue-note strong {
+  display: flex;
+  gap: 5px;
+  align-items: center;
+}
+.queue-note p {
+  margin-top: 5px;
+  line-height: 1.6;
+}
+.queue-note.shortage {
+  background: #fff3df;
+  color: #8a521b;
+}
+.status.waiting {
+  color: #965b17;
+}
+.status.waiting i {
+  background: #e79528;
+}
+.concurrency p {
+  white-space: normal;
 }
 .insfoot {
   padding: 14px 18px 15px;

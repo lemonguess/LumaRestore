@@ -143,7 +143,7 @@ async function probe(file, bytes, engineDir) {
   }
 }
 
-async function generate(file, dest, kind, engineDir) {
+async function generate(file, dest, kind, engineDir, start = 0) {
   const video = kind === 'video'
   const size = kind === 'thumb' ? 360 : video ? 1280 : 1920
   const scale =
@@ -180,7 +180,7 @@ async function generate(file, dest, kind, engineDir) {
         '-movflags',
         '+faststart',
       ]
-    : ['-frames:v', '1', '-an', '-c:v', 'mjpeg', '-q:v', '3', '-update', '1']
+    : ['-frames:v', '1', '-an', '-c:v', 'mjpeg', '-q:v', kind === 'poster' ? '2' : '3', '-update', '1']
   const temp = dest + '.' + randomUUID() + path.extname(dest)
   try {
     await tool(
@@ -192,6 +192,9 @@ async function generate(file, dest, kind, engineDir) {
         '1',
         '-threads',
         '2',
+        // No offset for a normal poster or thumbnail, even if the first frame is black.
+        // Completed clips seek to their source in-point before decoding a single frame.
+        ...(start > 0 ? ['-ss', String(start)] : []),
         ...input(file),
         '-map',
         '0:V:0',
@@ -313,23 +316,38 @@ class Media {
       return new Response(null, { status: 405, headers: { Allow: 'GET, HEAD' } })
     }
     // Paths must come from the trusted job record, never from the request URL.
+    const poster = variant === 'poster'
+    const view = poster ? new URL(request.url).searchParams.get('view') : null
     const name =
-      variant === 'output' ? job?.output : ['source', 'thumb'].includes(variant) ? job?.source : null
+      variant === 'output' || view === 'output'
+        ? job?.output
+        : ['source', 'thumb', 'poster'].includes(variant)
+          ? job?.source
+          : null
     if (!name) return new Response(null, { status: 404 })
     try {
       const { key, file, info } = await this.#details(name, engineDir)
-      if (variant !== 'thumb' && info.preview === 'direct') {
+      if (poster && info.kind !== 'video') return new Response(null, { status: 404 })
+      if (!poster && variant !== 'thumb' && info.preview === 'direct') {
         return await streamFile(request, file, info.mime)
       }
-      const kind = variant === 'thumb' ? 'thumb' : info.preview === 'still' ? 'image' : info.kind
-      const dest = path.join(this.#dir, key + '-' + kind + (kind === 'video' ? '.mp4' : '.jpg'))
+      const kind =
+        variant === 'thumb' ? 'thumb' : poster || info.preview === 'still' ? 'poster' : info.kind
+      const start =
+        view === 'trim' && job.output && Number.isFinite(job.start) && job.start > 0 ? job.start : 0
+      const cacheKey = start
+        ? createHash('sha256')
+            .update(key + ':' + start)
+            .digest('hex')
+        : key
+      const dest = path.join(this.#dir, cacheKey + '-' + kind + (kind === 'video' ? '.mp4' : '.jpg'))
       await this.#once(dest, async () => {
         const cached = await fs.stat(dest).catch((error) => {
           if (error.code !== 'ENOENT') throw error
         })
         if (cached?.size) return
         await fs.mkdir(this.#dir, { recursive: true })
-        await generate(file, dest, kind, engineDir)
+        await generate(file, dest, kind, engineDir, start)
       })
       return await streamFile(request, dest, kind === 'video' ? 'video/mp4' : 'image/jpeg')
     } catch (error) {
@@ -345,7 +363,8 @@ class Media {
       if (error.code === 'ENOENT') return []
       throw error
     })
-    const owned = /^[a-f0-9]{64}-(?:thumb|image|video)\.(?:jpg|mp4)(?:\.[a-f0-9-]{36}\.(?:jpg|mp4))?$/
+    const owned =
+      /^[a-f0-9]{64}-(?:thumb|poster|image|video)\.(?:jpg|mp4)(?:\.[a-f0-9-]{36}\.(?:jpg|mp4))?$/
     for (const entry of entries) {
       if (entry.isFile() && owned.test(entry.name)) await fs.unlink(path.join(this.#dir, entry.name))
     }

@@ -47,7 +47,7 @@ async function workspace(t) {
 test('unavailable files and untrusted variants never serve URL-selected content', async (t) => {
   const { dir, media } = await workspace(t)
   const job = { source: path.join(dir, 'missing.mp4') }
-  for (const variant of ['output', 'source', '../file', '__proto__']) {
+  for (const variant of ['output', 'source', 'poster', '../file', '__proto__']) {
     const res = await media.response(request(), job, variant, engine)
     assert.equal(res.status, 404)
   }
@@ -243,6 +243,84 @@ test(
       assert.equal(thumb.headers.get('content-type'), 'image/jpeg')
       assert.equal(Buffer.from(await thumb.arrayBuffer()).readUInt16BE(), 0xffd8)
     }
+  },
+)
+
+test(
+  'poster and thumbnail decode frame zero, including a black first frame, without a video proxy',
+  integration,
+  async (t) => {
+    const { dir, media, encode } = await workspace(t)
+    // Only frame zero has the requested color. A seek or a representative frame would be blue.
+    async function make(name, first) {
+      const file = path.join(dir, name)
+      await encode(
+        '-f',
+        'lavfi',
+        '-i',
+        'color=blue:size=640x360:rate=24:duration=2',
+        '-vf',
+        'drawbox=c=' + first + ":t=fill:enable='eq(n,0)'",
+        '-threads',
+        '2',
+        '-c:v',
+        'libx264',
+        '-pix_fmt',
+        'yuv420p',
+        file,
+      )
+      return file
+    }
+    const source = await make('第一帧.mkv', 'red')
+    const output = await make('黑场.mp4', 'black')
+    const job = { source, output, start: 0.5 }
+    assert.equal((await media.inspect(source, engine)).preview, 'proxy')
+    async function read(variant, view = '') {
+      const req = new Request('luma://studio/media/test/' + variant + '?view=' + view)
+      const result = await media.response(req, job, variant, engine)
+      assert.equal(result.status, 200)
+      assert.equal(result.headers.get('content-type'), 'image/jpeg')
+      const file = path.join(dir, variant + view + '.jpg')
+      await fs.writeFile(file, Buffer.from(await result.arrayBuffer()))
+      const info = await media.inspect(file, engine)
+      assert.equal(info.width, variant === 'thumb' ? 360 : 640)
+      const { stdout } = await run(
+        ffmpeg,
+        [
+          '-v',
+          'error',
+          '-nostdin',
+          '-i',
+          file,
+          '-vf',
+          'scale=1:1',
+          '-pix_fmt',
+          'rgb24',
+          '-frames:v',
+          '1',
+          '-f',
+          'rawvideo',
+          '-',
+        ],
+        { windowsHide: true, encoding: 'buffer' },
+      )
+      assert.equal(stdout.length, 3)
+      return [...stdout]
+    }
+    for (const variant of ['thumb', 'poster']) {
+      const [r, g, b] = await read(variant)
+      assert.ok(r > 230 && g < 15 && b < 15, 'Expected red frame zero, got ' + [r, g, b])
+    }
+    const [r, g, b] = await read('poster', 'trim')
+    assert.ok(b > 230 && g < 15 && r < 15, 'Trimmed source must show the clip in-point')
+    assert.ok(
+      (await read('poster', 'output')).every((v) => v < 10),
+      'Black first frame must stay black',
+    )
+    const cache = path.join(dir, 'media-v1')
+    assert.ok((await fs.readdir(cache)).every((name) => name.endsWith('.jpg')))
+    await media.clearCache()
+    assert.deepEqual(await fs.readdir(cache), [])
   },
 )
 

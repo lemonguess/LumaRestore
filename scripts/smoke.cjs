@@ -70,6 +70,9 @@ async function check({ win, store, queue, importFiles }) {
       url: location.href,
       notice: document.querySelector('.err, .toast, .lost, .loading')?.textContent,
       selected: document.querySelector('.row.selected .file')?.textContent,
+      status: document.querySelector('.row.selected .status')?.textContent,
+      selections: document.querySelectorAll('.frame .rect').length,
+      posterWidth: document.querySelector('.frame > img.first-frame')?.naturalWidth,
       video: document.querySelector('video')?.error?.message,
       readyState: document.querySelector('video')?.readyState,
     }))
@@ -191,6 +194,10 @@ async function check({ win, store, queue, importFiles }) {
   }
   await click('.sidebottom', '偏好设置')
   await until('preferences', () => !!document.querySelector('[role="dialog"] .defaults'))
+  const concurrency = '.modal select[aria-label="任务并发数"]'
+  assert.equal(store.settings().concurrency, 1)
+  assert.equal(await execute((s) => document.querySelector(s)?.value, concurrency), '1')
+  await change(concurrency, 2)
   await change('.modal select[aria-label="保留时间"]', 7)
   await change('.modal input[aria-label="修复强度"]', 1)
   await click('.modal .sens', '高')
@@ -205,6 +212,7 @@ async function check({ win, store, queue, importFiles }) {
     const { settings } = await window.studio.state()
     return (
       !document.querySelector('.modal') &&
+      settings.concurrency === 2 &&
       settings.strength === 1 &&
       settings.sensitivity === 'high' &&
       settings.retentionDays === 7 &&
@@ -226,43 +234,101 @@ async function check({ win, store, queue, importFiles }) {
 
   // Synthetic DOM PointerEvents cannot acquire pointer capture. Send real Chromium
   // input to this hidden test window only. No external debugging port is opened.
-  const frame = await execute(() => {
-    const { x, y, width, height } = document.querySelector('.frame').getBoundingClientRect()
-    return { x, y, width, height }
-  })
-  const drag = (type, fraction) =>
-    page.debugger.sendCommand('Input.dispatchMouseEvent', {
-      type,
-      x: Math.round(frame.x + frame.width * (0.32 + 0.36 * fraction)),
-      y: Math.round(frame.y + frame.height * (0.28 + 0.38 * fraction)),
-      button: 'left',
-      buttons: type === 'mouseReleased' ? 0 : 1,
-      clickCount: 1,
+  async function drawRegion({ x, y, w, h }) {
+    const frame = await execute(() => {
+      const { x, y, width, height } = document.querySelector('.frame').getBoundingClientRect()
+      return { x, y, width, height }
     })
-  page.debugger.attach('1.3')
-  try {
-    await drag('mousePressed', 0)
-    for (let step = 1; step <= 8; step++) {
-      await drag('mouseMoved', step / 8)
-      await delay(25)
+    const drag = (type, fraction) =>
+      page.debugger.sendCommand('Input.dispatchMouseEvent', {
+        type,
+        x: Math.round(frame.x + frame.width * (x + w * fraction)),
+        y: Math.round(frame.y + frame.height * (y + h * fraction)),
+        button: 'left',
+        buttons: type === 'mouseReleased' ? 0 : 1,
+        clickCount: 1,
+      })
+    page.debugger.attach('1.3')
+    try {
+      await drag('mousePressed', 0)
+      for (let step = 1; step <= 8; step++) {
+        await drag('mouseMoved', step / 8)
+        await delay(25)
+      }
+      await until('live selection', () => document.querySelector('.frame .rect')?.clientWidth > 50)
+      await drag('mouseReleased', 1)
+    } finally {
+      if (page.debugger.isAttached()) page.debugger.detach()
     }
-    await until('live selection', () => document.querySelector('.frame .rect')?.clientWidth > 50)
-    await drag('mouseReleased', 1)
-  } finally {
-    if (page.debugger.isAttached()) page.debugger.detach()
   }
-  await until(
-    'saved selection',
-    async (id) => {
-      const { jobs } = await window.studio.state()
-      return !!jobs.find((j) => j.id === id)?.rect && !!document.querySelector('.frame .rect')
-    },
-    photo.id,
-  )
-  const { rect } = store.get(photo.id)
-  for (const [key, value] of Object.entries({ x: 0.32, y: 0.28, w: 0.36, h: 0.38 })) {
-    assert.ok(Math.abs(rect[key] - value) < 0.025, 'Unexpected selection ' + JSON.stringify(rect))
+  async function savedRegions(count) {
+    await until(
+      count + ' saved regions in the viewer and the database',
+      async (id, count) => {
+        const { jobs } = await window.studio.state()
+        const job = jobs.find((j) => j.id === id)
+        return (
+          job?.rects?.length === count && document.querySelectorAll('.frame .rect').length === count
+        )
+      },
+      photo.id,
+      count,
+    )
+    const { rect, rects } = store.get(photo.id)
+    assert.ok(Array.isArray(rects))
+    assert.deepEqual(rect, rects[0] ?? null)
+    return rects
   }
+  const regions = [
+    { x: 0.32, y: 0.28, w: 0.36, h: 0.38 },
+    { x: 0.08, y: 0.58, w: 0.17, h: 0.21 },
+  ]
+  await drawRegion(regions[0])
+  const one = await savedRegions(1)
+  await drawRegion(regions[1])
+  const both = await savedRegions(2)
+  for (const [index, expected] of regions.entries()) {
+    for (const [key, value] of Object.entries(expected)) {
+      assert.ok(Math.abs(both[index][key] - value) < 0.025, 'Unexpected region ' + JSON.stringify(both))
+    }
+  }
+  await click('.region-tools', '撤销')
+  assert.deepEqual(await savedRegions(1), one)
+  await click('.region-tools', '重做')
+  assert.deepEqual(await savedRegions(2), both)
+  await click('.region-tools', '清空选区')
+  assert.deepEqual(await savedRegions(0), [])
+  await click('.region-tools', '撤销')
+  assert.deepEqual(await savedRegions(2), both)
+  // Verify a drag inside a box moves only that box, and keyboard undo and
+  // delete act on the focused preview without touching other tasks.
+  await drawRegion({ x: 0.16, y: 0.68, w: 0.05, h: -0.04 })
+  const moved = await savedRegions(2)
+  assert.deepEqual(moved[0], both[0])
+  assert.ok(Math.abs(moved[1].x - both[1].x - 0.05) < 0.01)
+  const key = async (key, ctrlKey = false, shiftKey = false) =>
+    execute(
+      (key, ctrlKey, shiftKey) => {
+        const el = document.querySelector('.region-layer')
+        el.focus()
+        el.dispatchEvent(
+          new KeyboardEvent('keydown', { key, ctrlKey, shiftKey, bubbles: true, cancelable: true }),
+        )
+      },
+      key,
+      ctrlKey,
+      shiftKey,
+    )
+  await key('z', true)
+  assert.deepEqual(await savedRegions(2), both)
+  await key('z', true, true)
+  assert.deepEqual(await savedRegions(2), moved)
+  await key('Delete')
+  assert.deepEqual(await savedRegions(1), one)
+  await key('z', true)
+  assert.deepEqual(await savedRegions(2), moved)
+  await key('z', true)
+  assert.deepEqual(await savedRegions(2), both)
   await until('manual submit enabled', () => !!document.querySelector('.run:enabled'))
   await snapshot('selection')
 
@@ -283,6 +349,39 @@ async function check({ win, store, queue, importFiles }) {
     })
   await refreshResources(pressure)
   await until('matching free RAM, commit and GPU memory in both panels', lowValuesVisible)
+  await click('.insfoot', '加入队列')
+  await until(
+    'resource-constrained task stays queued without launching a worker',
+    async (id) => {
+      const { jobs } = await window.studio.state()
+      const job = jobs.find((j) => j.id === id)
+      return (
+        job?.status === 'queued' &&
+        job.waitReason === 'resources' &&
+        document.querySelector('.row.selected .status')?.textContent.includes('等待资源')
+      )
+    },
+    photo.id,
+  )
+  assert.equal(attempts, 0)
+  assert.equal(queue.running.size, 0)
+  assert.ok(!store.all().some((job) => job.status === 'running'))
+  await click('.insfoot', '取消任务')
+  await until(
+    'cancel waiting task',
+    async (id) => {
+      const { jobs } = await window.studio.state()
+      const job = jobs.find((j) => j.id === id)
+      return ['cancelled', 'ready'].includes(job?.status) && !job.waitReason
+    },
+    photo.id,
+  )
+  assert.equal(attempts, 0)
+  if (store.get(photo.id).status === 'cancelled') {
+    store.update(photo.id, { status: 'ready', stage: '待处理', finishedAt: null })
+    queue.notify()
+  }
+  await until('cancelled task again reports live resource readings', lowValuesVisible)
   store.update(photo.id, {
     status: 'error',
     stage: '系统空闲内存或可提交内存只剩 2.9 GB，请在其他任务释放内存后重试。',
@@ -308,18 +407,44 @@ async function check({ win, store, queue, importFiles }) {
   queue.notify()
   await until('restored selected task', () => !!document.querySelector('.row.selected .ready'))
 
+  async function expectPoster(container, visible) {
+    await until(
+      container + ' first frame ' + (visible ? 'visible' : 'hidden'),
+      (container, visible) => {
+        const img = document.querySelector(container + ' > img.first-frame')
+        const shown =
+          img?.getClientRects().length > 0 &&
+          getComputedStyle(img).visibility !== 'hidden' &&
+          getComputedStyle(img).opacity !== '0'
+        if (!visible) return !shown
+        if (!shown || !img.complete || !img.naturalWidth) return false
+        const url = new URL(img.src)
+        return (
+          url.pathname.endsWith('/poster') &&
+          (container !== '.overlay' || url.searchParams.get('view') === 'output')
+        )
+      },
+      container,
+      visible,
+    )
+  }
   if (process.env.LUMA_TEST_VIDEO) {
     const movie = await importAndSelect(path.resolve(process.env.LUMA_TEST_VIDEO), 'video')
     assert.notEqual(movie.preview, 'still', 'Use a playable test video to verify play and seek')
-    await until('decoded first frame', () => {
-      const el = document.querySelector('.frame > video')
-      return el?.readyState >= 2 && el.videoWidth > 0 && el.duration > 0
-    })
+    await expectPoster('.frame', true)
     await click('.playbar', '播放')
     await until('video time advancing', () => {
       const el = document.querySelector('.frame > video')
-      return !el.paused && el.currentTime > 0.03 && !!document.querySelector('.playbar [title="暂停"]')
+      return (
+        el?.readyState >= 2 &&
+        el.videoWidth > 0 &&
+        el.duration > 0 &&
+        !el.paused &&
+        el.currentTime > 0.03 &&
+        !!document.querySelector('.playbar [title="暂停"]')
+      )
     })
+    await expectPoster('.frame', false)
     await click('.playbar', '暂停')
     await until('paused video', () => document.querySelector('.frame > video')?.paused)
     const target = Math.round(movie.duration * 55) / 100
@@ -336,7 +461,10 @@ async function check({ win, store, queue, importFiles }) {
       const el = document.querySelector('.frame > video')
       return el.clientWidth > 100 && el.clientHeight > 100 && !document.querySelector('.lost')
     })
+    await expectPoster('.frame', false)
     await snapshot('video')
+    await change('.playbar input[aria-label="视频进度"]', 0)
+    await expectPoster('.frame', true)
   } else {
     console.log('Skipped video playback and video.png. Set LUMA_TEST_VIDEO for this check.')
   }
@@ -361,13 +489,15 @@ async function check({ win, store, queue, importFiles }) {
   )
   gate.resolve()
   await until('completed comparison', () => {
-    const after = document.querySelector('.overlay video, .overlay img')
+    const after = document.querySelector('.overlay > img')
     return (
       !!document.querySelector('.row.selected .done') &&
       !!document.querySelector('.split') &&
-      (after instanceof HTMLVideoElement ? after.readyState >= 2 : after?.naturalWidth > 0)
+      after?.complete &&
+      after.naturalWidth > 0
     )
   })
+  if (process.env.LUMA_TEST_VIDEO) await expectPoster('.overlay', true)
   await click('.viewerbar', '结果')
   await until('after-only view', () => !document.querySelector('.split'))
   await click('.viewerbar', '对比')

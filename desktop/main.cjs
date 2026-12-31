@@ -2,7 +2,7 @@
 const { app, BrowserWindow, dialog, ipcMain, protocol, session, shell, Menu } = require('electron')
 const fs = require('node:fs')
 const path = require('node:path')
-const { execFile } = require('node:child_process')
+const { probeResources } = require('./resources.cjs')
 const { Store } = require('./store.cjs')
 const { Media } = require('./media.cjs')
 const { Queue, checkEngine } = require('./queue.cjs')
@@ -56,55 +56,12 @@ function engineLocation() {
   ]
   return options.find(checkEngine) || options[1]
 }
-// Only the trusted local runtime can supply the same counters used by the worker.
-function probeResources(engineDir) {
-  if (!checkEngine(engineDir)) return Promise.resolve(null)
-  return new Promise((resolve) => {
-    execFile(
-      path.join(engineDir, 'python.exe'),
-      ['-I', '-S', '-B', path.join(root, 'engine', 'luma_resources.py')],
-      {
-        cwd: engineDir,
-        windowsHide: true,
-        timeout: 8000,
-        maxBuffer: 16384,
-        encoding: 'utf8',
-      },
-      (error, stdout) => {
-        if (error) return resolve(null)
-        try {
-          const data = JSON.parse(stdout)
-          for (const key of ['gpu', 'ram', 'commit']) {
-            const counter = data[key]
-            if (
-              !counter ||
-              !Number.isFinite(counter.free) ||
-              !Number.isFinite(counter.total) ||
-              counter.total <= 0 ||
-              counter.free < 0
-            )
-              data[key] = null
-          }
-          if (
-            !['ram', 'commit', 'autoVideo', 'other'].every(
-              (k) => Number.isFinite(data.limits?.[k]) && data.limits[k] > 0,
-            )
-          )
-            return resolve(null)
-          resolve(data)
-        } catch {
-          resolve(null)
-        }
-      },
-    )
-  })
-}
 function serve(store, media) {
   protocol.handle('luma', async (request) => {
     const u = new URL(request.url)
     if (u.host !== 'studio' || !['GET', 'HEAD'].includes(request.method))
       return new Response(null, { status: 403 })
-    const match = /^\/media\/([0-9a-f-]{36})\/(thumb|source|output)$/.exec(u.pathname)
+    const match = /^\/media\/([0-9a-f-]{36})\/(thumb|source|output|poster)$/.exec(u.pathname)
     if (match) {
       const job = store.get(match[1])
       if (!job) return new Response(null, { status: 404 })
@@ -135,6 +92,7 @@ async function openStudio({
     outputDir: path.join(base, 'Output'),
     workspaceDir: path.join(base, 'Workspace'),
     retentionDays: 0,
+    concurrency: 1,
     manual: false,
     strength: 0.9,
     sensitivity: 'normal',
@@ -143,7 +101,7 @@ async function openStudio({
   const media = new Media(path.join(home, 'previews'))
   // Clear only owned proxies of the previous session before opening any previews.
   await media.clearCache().catch((error) => console.warn('Preview cleanup skipped:', error.message))
-  const queue = new Queue(store, path.join(root, 'engine', 'worker.py'))
+  const queue = new Queue(store, path.join(root, 'engine', 'worker.py'), undefined, { readResources })
   session.defaultSession.setPermissionRequestHandler((_, __, reply) => reply(false))
   session.defaultSession.setPermissionCheckHandler(() => false)
   serve(store, media)
@@ -231,6 +189,7 @@ async function openStudio({
   let pendingProbe = null
   channel('resources', () => {
     const { engineDir } = store.settings()
+    if (!checkEngine(engineDir)) return null
     if (pendingProbe?.engineDir === engineDir) return pendingProbe.result
     const result = readResources(engineDir).finally(() => {
       if (pendingProbe?.result === result) pendingProbe = null
@@ -264,8 +223,12 @@ async function openStudio({
     return dir
   })
   channel('settings', (settings) => {
-    if (queue.active || store.all().some((j) => j.status === 'queued'))
-      throw Error('请先等待队列结束或取消任务，再更改设置')
+    const current = store.settings()
+    if (
+      (queue.active || store.all().some((j) => j.status === 'queued')) &&
+      dirKeys.some((key) => settings[key] !== current[key])
+    )
+      throw Error('请先等待队列结束或取消任务，再更改文件位置')
     if (
       ![8, 12, 16, 20, 24].includes(settings.gpuMemory) ||
       !(settings.strength >= 0.7 && settings.strength <= 1.2)
@@ -280,6 +243,7 @@ async function openStudio({
       fs.accessSync(settings[key], fs.constants.W_OK)
     }
     const next = store.configure(settings)
+    if (current.concurrency !== next.concurrency || current.gpuMemory !== next.gpuMemory) queue.pump()
     publish()
     return next
   })
@@ -325,7 +289,7 @@ async function openStudio({
       event.preventDefault()
       const action = dialog.showMessageBoxSync(win, {
         type: 'question',
-        message: '停止本次修复并退出？',
+        message: '停止所有正在运行的修复并退出？',
         detail: '队列中的素材会保留，重新打开后可再次开始。',
         buttons: ['继续处理', '停止并退出'],
         cancelId: 0,

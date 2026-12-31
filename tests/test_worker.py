@@ -1,5 +1,6 @@
 """CPU-only worker tests. Run with the Kukkiri Python executable, no model files are loaded."""
 import json
+import errno
 import os
 from pathlib import Path
 import shutil
@@ -19,6 +20,7 @@ import worker
 
 ENGINE = Path(os.environ.get("LUMA_ENGINE_DIR", ROOT.parent / "LTX-Repair" / "kukkiri"))
 RECT = dict(x=.25, y=.25, w=.5, h=.5)
+REGIONS = [dict(x=.05, y=.3, w=.2, h=.4), dict(x=.75, y=.3, w=.2, h=.4)]
 
 
 class FakeModel:
@@ -76,6 +78,27 @@ class WorkerTest(unittest.TestCase):
             self.assertEqual(result.getpixel((79, 100)), (10, 20, 30, 130))
             self.assertEqual(result.getpixel((242, 100)), (10, 20, 30, 130))
         self.assertEqual([e["progress"] for e in self.events], sorted(e["progress"] for e in self.events))
+
+    def test_regions_override_legacy_rect_and_limit(self):
+        self.assertEqual(self.job().rects, ((.25, .25, .5, .5),))
+        self.assertIsNone(self.job(rects=[]).rect)
+        self.assertEqual(len(self.job(rects=REGIONS*4).rects), 8)
+        self.assertEqual(self.job(rects=REGIONS).rect, (.05, .3, .2, .4))
+        for value in (None, RECT, [None], [RECT]*9, [RECT, {**RECT, "y": .8}]):
+            with self.assertRaises(worker.JobError):
+                self.job(rects=value)
+        self.assertEqual(self.job(rects=[]).rects, ())
+
+    def test_two_photo_regions_share_model_and_preserve_gap(self):
+        job = self.job(rects=REGIONS)
+        with patch.object(worker, "prepare_gpu", return_value=10), \
+                patch.object(worker, "load_ltx", return_value=FakeModel()) as load:
+            worker.restore_image(job, job.output, self.progress)
+        load.assert_called_once()
+        with Image.open(job.output) as result:
+            for x in (50, 270):
+                self.assertEqual(result.getpixel((x, 100)), (240, 80, 40, 130))
+            self.assertEqual(result.getpixel((160, 100)), (10, 20, 30, 130))
 
     def test_jpeg_orientation_and_webp(self):
         for ext, size in (("jpeg", (100, 200)), ("webp", (200, 100))):
@@ -170,6 +193,99 @@ worker.copy_across_volumes(Path(sys.argv[2]), Path(sys.argv[3]))
                 worker.prepare_gpu(self.job())
             snapshot.assert_called_once()
 
+    def test_low_resources_before_work_folder_creation(self):
+        with patch.object(worker.luma_resources, "snapshot", return_value=self.status(commit=1)), \
+                patch.object(worker.tempfile, "TemporaryDirectory") as temp:
+            with self.assertRaises(worker.ResourceShortage) as shortage:
+                worker.run(self.job(), self.progress)
+        temp.assert_not_called()
+        self.assertEqual(worker.error_payload(shortage.exception)["code"], "resource_shortage")
+        self.assertFalse(self.job().output.exists())
+
+    def test_only_temporary_resource_failures_are_retryable(self):
+        OutOfMemoryError = type("OutOfMemoryError", (RuntimeError,), {})
+        wrapped = RuntimeError("inference failed")
+        wrapped.__cause__ = OutOfMemoryError("allocation failed")
+        commit_error = OSError("页面文件太小")
+        commit_error.winerror = 1455
+        for exc in (MemoryError(), OutOfMemoryError(), wrapped, commit_error, OSError(errno.ENOMEM, "RAM"),
+                    RuntimeError("CUDA out of memory"), RuntimeError("CUDA_ERROR_OUT_OF_MEMORY"),
+                    RuntimeError("DefaultCPUAllocator: can't allocate memory")):
+            with self.subTest(exc=exc):
+                self.assertEqual(worker.error_payload(exc)["code"], "resource_shortage")
+        for exc in (FileNotFoundError("1455.png"), ValueError("bad rect"), OSError(errno.ENOSPC, "no space"),
+                    RuntimeError("CUDA driver version is insufficient"), worker.JobError("缺少模型"),
+                    RuntimeError("failed to decode frame 1455"), PermissionError("xx")):
+            with self.subTest(exc=exc):
+                self.assertNotIn("code", worker.error_payload(exc))
+        for job, status in ((self.job(gpuMemory=3), self.status()), (self.job(), {**self.status(), "gpu": None})):
+            with self.assertRaises(worker.JobError) as invalid:
+                worker.startup_budget(job, status)
+            self.assertNotIn("code", worker.error_payload(invalid.exception))
+
+    def test_actual_jsonl_resources_in_isolated_process(self):
+        config = self.root / "job.json"
+        config.write_text(json.dumps(self.config), encoding="utf-8")
+        source = """
+import sys
+sys.path.insert(0, sys.argv.pop(1))
+import worker
+status = worker.json.loads(sys.argv.pop(1))
+worker.luma_resources.snapshot = lambda: status
+sys.exit(worker.main())
+"""
+        p = subprocess.run([ENGINE / "python.exe", "-I", "-B", "-c", source, ROOT / "engine",
+                            json.dumps(self.status(ram=2)), config], capture_output=True, timeout=20, encoding="utf8")
+        self.assertNotEqual(p.returncode, 0)
+        events = [json.loads(line) for line in p.stdout.splitlines()]
+        self.assertEqual(events[-1]["code"], "resource_shortage")
+        self.assertIn("物理内存", events[-1]["error"])
+        self.assertFalse(self.job().output.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows cross-process initialization guard")
+    def test_cross_process_init_reservation_and_release(self):
+        source = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import worker
+try:
+    with worker.cache_guard(worker.Path(sys.argv[2]), 'detector'):
+        print('entered')
+except worker.ResourceShortage as e:
+    print(worker.error_payload(e)['code'])
+"""
+        def child():
+            return subprocess.check_output([ENGINE / "python.exe", "-I", "-B", "-c", source,
+                                            ROOT / "engine", self.root], timeout=20).strip()
+        with worker.cache_guard(self.root, "detector"):
+            self.assertEqual(child(), b"resource_shortage")
+            with worker.cache_guard(self.root, "primary"):
+                pass
+        self.assertEqual(child(), b"entered")
+
+    @unittest.skipUnless(os.name == "nt", "Windows cross-process initialization guard")
+    def test_staged_auto_only_locks_initialization(self):
+        from kukkiri import remaster
+        job = self.job(kind="video", rects=[], output=str(self.root / "auto.mp4"))
+
+        def staged(*args, progress, **kwargs):
+            for phase, pct, held in (("preparing", 0, "detector"), ("detect", 1, None),
+                                     ("preparing", 15, None), ("ltx", 25, None),
+                                     ("preparing", 85, "primary"), ("remaster", 92, None)):
+                progress(remaster.ProgressEvent(pct, phase))
+                for category in ("detector", "primary"):
+                    if category == held:
+                        with self.assertRaisesRegex(worker.ResourceShortage, "引擎初始化"):
+                            with worker.cache_guard(job.weights, category):
+                                pass
+                    else:
+                        with worker.cache_guard(job.weights, category):
+                            pass
+            return SimpleNamespace(frames_touched=1)
+
+        with patch.object(remaster, "remaster", staged):
+            worker.restore_auto(job, job.source, job.output, self.progress)
+
     def test_startup_budget_targets_individual_shortages(self):
         for key, label in (("ram", "可用物理内存"), ("commit", "可提交内存"), ("gpu", "可用显存")):
             status = self.status(**{key: 3.456})
@@ -242,10 +358,11 @@ worker.copy_across_volumes(Path(sys.argv[2]), Path(sys.argv[3]))
         path = self.make_video(True)
         job = self.job(kind="video", source=str(path), output=str(self.root / "结果.mp4"),
                        start=.2, duration=.6)
-        def fake_clip(job, src, out, *_):
+        def fake_clip(model, src, out, *_):
             subprocess.run([job.ffmpeg, "-v", "error", "-i", src, "-vf", "drawbox=c=blue:t=fill",
                             "-c:v", "libx264", "-threads", "2", out], check=True, timeout=20)
-        with patch.object(worker, "prepare_gpu", return_value=8), patch.object(worker, "restore_clip", fake_clip):
+        with patch.object(worker, "prepare_gpu", return_value=8), patch.object(worker, "load_ltx"), \
+                patch.object(worker, "restore_clip", fake_clip):
             worker.restore_video(job, job.output, self.progress)
         info = worker.probe(job, job.output)
         self.assertEqual((info.size, info.frames, info.audio), ((320, 240), 18, ("aac",)))
@@ -255,6 +372,49 @@ worker.copy_across_volumes(Path(sys.argv[2]), Path(sys.argv[3]))
         frame = np.frombuffer(raw, np.uint8).reshape(240, 320, 3)
         self.assertGreater(frame[20, 20, 0], 220)
         self.assertGreater(frame[120, 160, 2], 220)
+
+    def test_multi_video_one_model_one_composite_and_no_change_in_gap(self):
+        job = self.job(kind="video", source=str(self.make_video(True)), output=str(self.root / "multiple.mp4"),
+                       start=.15, duration=.6, rects=REGIONS)
+        def blue(model, src, out, count, advance):
+            self.assertIs(model, identity)
+            subprocess.run([job.ffmpeg, "-v", "error", "-i", src, "-vf", "drawbox=c=blue:t=fill",
+                            "-c:v", "libx264", "-threads", "2", out], check=True, timeout=20)
+            advance(count)
+        identity = object()
+        with patch.object(worker, "prepare_gpu", return_value=8), \
+                patch.object(worker, "load_ltx", return_value=identity) as load, \
+                patch.object(worker, "restore_clip", side_effect=blue) as clips, \
+                patch.object(worker, "transcode", wraps=worker.transcode) as encodes:
+            worker.restore_video(job, job.output, self.progress)
+        load.assert_called_once()
+        self.assertEqual(clips.call_count, 2)
+        self.assertEqual(encodes.call_count, 2)  # One multi-output crop pass, one final composite.
+        self.assertEqual(worker.probe(job, job.output).audio, ("aac",))
+        raw = subprocess.check_output([job.ffmpeg, "-v", "error", "-i", job.output, "-frames:v", "1",
+                                       "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], timeout=15)
+        frame = np.frombuffer(raw, np.uint8).reshape(240, 320, 3)
+        self.assertGreater(frame[120, 50, 2], 220)
+        self.assertGreater(frame[120, 270, 2], 220)
+        self.assertGreater(frame[120, 160, 0], 220)
+        events = [e["progress"] for e in self.events]
+        self.assertEqual(events, sorted(events))
+
+    def test_eight_video_rectangles_use_one_final_encode(self):
+        boxes = [dict(x=.25*(i % 4), y=.5*(i//4), w=.18, h=.25) for i in range(8)]
+        job = self.job(kind="video", source=str(self.make_video(False)), output=str(self.root / "eight.mp4"),
+                       duration=.2, rects=boxes)
+        def identity(model, crop, restored, count, advance):
+            shutil.copyfile(crop, restored)
+            advance(count)
+        with patch.object(worker, "prepare_gpu", return_value=8), patch.object(worker, "load_ltx") as load, \
+                patch.object(worker, "restore_clip", side_effect=identity) as clips, \
+                patch.object(worker, "transcode", wraps=worker.transcode) as encodes:
+            worker.restore_video(job, job.output, self.progress)
+        self.assertEqual(clips.call_count, 8)
+        load.assert_called_once()
+        self.assertEqual(encodes.call_count, 2)
+        self.assertEqual(worker.probe(job, job.output).frames, 6)
 
     def test_auto_video_short_section_no_audio(self):
         path = self.make_video(False)

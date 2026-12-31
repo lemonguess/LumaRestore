@@ -24,7 +24,13 @@ const engineFiles = [
 const video = { kind: 'video', width: 640, height: 360, duration: 10, fps: 24 }
 const photo = { kind: 'image', width: 400, height: 300, duration: 0, fps: 0 }
 
-function setup(t) {
+const enough = {
+  gpu: { free: 24, total: 24 },
+  ram: { free: 28, total: 32 },
+  commit: { free: 60, total: 64 },
+  limits: { ram: 6, commit: 6, autoVideo: 8, other: 5.4 },
+}
+function setup(t, options = {}) {
   const root = fs.mkdtempSync(path.join(__dirname, '.queue-test-'))
   const settings = {
     engineDir: path.join(root, '引擎'),
@@ -64,7 +70,10 @@ function setup(t) {
     queue.emit('invoked')
     return promise
   }
-  const queue = new Queue(store, 'mock-worker.py', run)
+  const queue = new Queue(store, 'mock-worker.py', run, {
+    readResources: async () => enough,
+    ...options,
+  })
   t.after(async () => {
     queue.shutdown()
     await nextTurn()
@@ -91,6 +100,199 @@ function setup(t) {
   }
   return { settings, store, queue, add, calls, invoked }
 }
+
+async function until(condition) {
+  const end = Date.now() + 3000
+  while (!condition()) {
+    if (Date.now() >= end) assert.fail('Timed out waiting for queue transition')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+}
+
+test('FIFO order uses submission time, waits without a workspace, and probes again for every task', async (t) => {
+  let sample = { ...enough, commit: { free: 1, total: 64 } }
+  let checks = 0
+  const { store, settings, queue, add, invoked, calls } = setup(t, {
+    readResources: async () => {
+      checks++
+      return sample
+    },
+    recheckMs: 45,
+  })
+  const later = add(),
+    first = add('先执行.png', photo)
+  queue.enqueue([first.id, later.id])
+  await until(() => store.get(first.id).waitReason === 'resources')
+  assert.match(store.get(first.id).stage, /提交余量/)
+  assert.equal(calls.length, 0)
+  assert.ok(!fs.existsSync(settings.workspaceDir))
+  sample = enough
+  const a = await invoked(0)
+  assert.equal(a.job.id, first.id)
+  assert.ok(checks >= 2)
+  sample = { ...enough, gpu: { free: 7, total: 24 } }
+  a.finish()
+  await until(() => store.get(later.id).waitReason === 'resources')
+  assert.match(store.get(later.id).stage, /显存/)
+  assert.equal(calls.length, 1)
+  queue.pause(true)
+  sample = enough
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  assert.equal(calls.length, 1)
+  queue.pause(false)
+  const b = await invoked(1)
+  assert.equal(b.job.id, later.id)
+  assert.equal(store.get(later.id).waitReason, null)
+  b.finish()
+  await nextTurn()
+})
+
+test('manual and automatic thresholds differ and an unavailable monitor never starts a worker', async (t) => {
+  let sample = null
+  const { store, queue, add, invoked, calls } = setup(t, { readResources: async () => sample })
+  const manual = add(),
+    auto = add('自动.mp4')
+  queue.edit(manual.id, { manual: true, rects: [{ x: 0.1, y: 0.1, w: 0.2, h: 0.2 }] })
+  queue.enqueue([manual.id, auto.id])
+  await until(() => store.get(manual.id).waitReason === 'resources')
+  assert.match(store.get(manual.id).stage, /无法读取/)
+  sample = { ...enough, gpu: { free: 5.4, total: 24 } }
+  await queue.pump()
+  const call = await invoked(0)
+  call.finish()
+  await until(() => store.get(auto.id).waitReason === 'resources')
+  queue.cancel(auto.id)
+  assert.equal(store.get(auto.id).waitReason, null)
+  assert.equal(store.get(auto.id).status, 'cancelled')
+  assert.equal(calls.length, 1)
+})
+
+test('worker resource failure retains order and backs off before retry; cancellation wins', async (t) => {
+  const { store, queue, add, calls, invoked } = setup(t, { recheckMs: 180 })
+  const first = add(),
+    second = add('随后.mp4')
+  queue.enqueue([first.id, second.id])
+  const one = await invoked(0)
+  one.reject(Object.assign(Error('资源不足'), { code: 'resource_shortage' }))
+  await nextTurn()
+  assert.equal(store.get(first.id).status, 'queued')
+  assert.equal(store.get(first.id).waitReason, 'resources')
+  assert.ok(store.get(first.id).retryAt)
+  await queue.pump()
+  assert.equal(calls.length, 1)
+  const retry = await invoked(1)
+  assert.equal(retry.job.id, first.id)
+  assert.notEqual(retry.job.workspace, one.job.workspace)
+  one.report({ progress: 98 })
+  assert.equal(store.get(first.id).progress, 0)
+  retry.reject(Object.assign(Error('资源不足'), { code: 'resource_shortage' }))
+  await nextTurn()
+  queue.cancel(first.id)
+  const after = await invoked(2)
+  assert.equal(after.job.id, second.id)
+  after.finish()
+  await nextTurn()
+  assert.equal(store.get(first.id).status, 'cancelled')
+})
+
+test('concurrent jobs reserve resources, obey live limit changes and cancel independently', async (t) => {
+  const { store, queue, add, calls, invoked } = setup(t)
+  store.configure({ concurrency: 2 })
+  const tasks = ['a', 'b', 'c', 'd'].map((s) => add(s + '.mp4'))
+  queue.enqueue(tasks.map((j) => j.id))
+  const first = await invoked(0)
+  const second = await invoked(1)
+  assert.equal(queue.running.size, 2)
+  assert.notEqual(first.job.workspace, second.job.workspace)
+  assert.ok(first.job.gpuMemory + second.job.gpuMemory <= 24)
+  assert.equal(calls.length, 2)
+  store.configure({ concurrency: 1 })
+  queue.cancel(tasks[0].id)
+  await nextTurn()
+  await queue.pump()
+  assert.equal(first.stops, 1)
+  assert.equal(second.stops, 0)
+  assert.equal(calls.length, 2)
+  store.configure({ concurrency: 2 })
+  await queue.pump()
+  const third = await invoked(2)
+  assert.equal(third.job.id, tasks[2].id)
+  queue.shutdown()
+  await nextTurn()
+  assert.equal(calls.length, 3)
+  assert.equal(second.stops, 1)
+  assert.equal(third.stops, 1)
+  assert.equal(queue.running.size, 0)
+  assert.equal(store.get(tasks[3].id).status, 'queued')
+})
+
+test('a shared startup reservation prevents double spending the same free VRAM', async (t) => {
+  const { store, queue, add, calls, invoked } = setup(t, {
+    readResources: async () => ({ ...enough, gpu: { free: 14, total: 24 } }),
+  })
+  store.configure({ concurrency: 3 })
+  const tasks = [add(), add('二.mp4')]
+  queue.enqueue(tasks.map((j) => j.id))
+  const a = await invoked(0)
+  await until(() => store.get(tasks[1].id).waitReason === 'resources')
+  assert.equal(calls.length, 1)
+  a.finish()
+  const b = await invoked(1)
+  assert.equal(b.job.id, tasks[1].id)
+  b.finish()
+  await nextTurn()
+})
+
+test('cancel/requeue, pause and close during a pending probe cannot launch stale jobs', async (t) => {
+  const first = Promise.withResolvers()
+  let probes = 0
+  const { store, queue, add, calls, invoked } = setup(t, {
+    readResources: async () => (++probes === 1 ? first.promise : enough),
+  })
+  const job = add()
+  queue.enqueue([job.id])
+  queue.cancel(job.id)
+  queue.enqueue([job.id])
+  queue.pause(true)
+  first.resolve(enough)
+  await nextTurn()
+  assert.equal(calls.length, 0)
+  queue.pause(false)
+  const call = await invoked(0)
+  assert.equal(probes, 2)
+  call.finish()
+  await nextTurn()
+  const last = Promise.withResolvers()
+  queue.readResources = () => last.promise
+  queue.enqueue([add('final.mp4').id])
+  queue.shutdown()
+  store.close()
+  last.resolve(enough)
+  await nextTurn()
+  assert.equal(calls.length, 1)
+})
+
+test('up to eight user rectangles persist, are copied and validated atomically', async (t) => {
+  const { store, queue, add, invoked } = setup(t)
+  const task = add()
+  const rects = Array.from({ length: 8 }, (_, n) => ({ x: n / 10, y: 0.1, w: 0.08, h: 0.3 }))
+  const edited = queue.edit(task.id, { manual: true, rects })
+  assert.deepEqual(edited.rects, rects)
+  assert.deepEqual(edited.rect, rects[0])
+  assert.throws(() => queue.edit(task.id, { rects: [...rects, rects[0]] }))
+  assert.throws(() => queue.edit(task.id, { rects: [rects[0], { ...rects[1], w: 1 }] }))
+  assert.deepEqual(store.get(task.id), edited)
+  const copy = queue.duplicate(task.id)
+  assert.deepEqual(copy.rects, rects)
+  queue.edit(copy.id, { manual: false })
+  assert.deepEqual(store.get(copy.id).rects, [])
+  assert.equal(store.get(copy.id).rect, null)
+  queue.enqueue([task.id])
+  const call = await invoked(0)
+  assert.deepEqual(call.job.rects, rects)
+  call.finish()
+  await nextTurn()
+})
 
 test('manual defaults cannot run as automatic detection before drawing', (t) => {
   const { store, queue, add } = setup(t)

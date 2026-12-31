@@ -7,26 +7,43 @@ import {
   Minimize2,
   Volume2,
   VolumeX,
-  Scan,
   ImageOff,
-  RotateCcw,
 } from 'lucide-react'
 import { type Job, type Rect, uri, seconds } from './model'
+import { useRegions } from './Regions'
 const clamp = (n: number) => Math.max(0, Math.min(1, n))
+
+// Inspect a tiny copy of the displayed local still. Never skip a dark opening frame.
+function darkFrame(image: HTMLImageElement) {
+  const canvas = document.createElement('canvas')
+  canvas.width = 24
+  canvas.height = 16
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return false
+  ctx.drawImage(image, 0, 0, canvas.width, canvas.height)
+  return ctx
+    .getImageData(0, 0, canvas.width, canvas.height)
+    .data.every((value, i) => i % 4 === 3 || value <= 8)
+}
+
 type Props = {
   job?: Job
   draw: boolean
-  onRect: (r: Rect | null) => void
+  onRects: (rects: Rect[]) => void
   onCursor: (t: number) => void
 }
-export default function Viewer({ job, draw, onRect, onCursor }: Props) {
+export default function Viewer({ job, draw, onRects, onCursor }: Props) {
   const demo = !job,
     output = !!job?.output
   const [mode, setMode] = useState<'source' | 'split' | 'result'>(demo || output ? 'split' : 'source')
   const [split, setSplit] = useState(demo ? 32 : 50)
   const [expanded, setExpanded] = useState(false)
   const [frame, setFrame] = useState({ width: 1, height: 1 })
-  const [rect, setRect] = useState<Rect | null>(null)
+  const [black, setBlack] = useState(false)
+  const [posterFailed, setPosterFailed] = useState(false)
+  const [resultPosterFailed, setResultPosterFailed] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const pendingSeek = useRef<number | null>(null)
   const [cursor, setCursor] = useState(0)
   const [playing, setPlaying] = useState(false),
     [muted, setMuted] = useState(true)
@@ -35,7 +52,6 @@ export default function Viewer({ job, draw, onRect, onCursor }: Props) {
     video = useRef<HTMLVideoElement>(null),
     after = useRef<HTMLVideoElement>(null),
     pixel = useRef<HTMLCanvasElement>(null)
-  const anchor = useRef<{ x: number; y: number } | null>(null)
   const movie = job?.kind === 'video',
     still = movie && job.preview === 'still'
   const duration = job?.duration ?? 0
@@ -44,6 +60,9 @@ export default function Viewer({ job, draw, onRect, onCursor }: Props) {
   const aspect = job ? job.width / job.height : 1.5
   const canCompare = demo || (output && !still)
   const show = mode === 'split' && canCompare
+  const regions = useRegions(job, draw, onRects, () => video.current?.pause())
+  const first = !playing && cursor < 0.001
+  const poster = movie ? uri(job, 'poster') + (begin ? '?view=trim' : '') : ''
   useLayoutEffect(() => {
     const el = stage.current!
     const fit = () => {
@@ -57,7 +76,7 @@ export default function Viewer({ job, draw, onRect, onCursor }: Props) {
   }, [aspect])
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setExpanded(false)
+      if (e.key === 'Escape' && !document.querySelector('[role="dialog"]')) setExpanded(false)
     }
     window.addEventListener('keydown', key)
     return () => window.removeEventListener('keydown', key)
@@ -77,24 +96,33 @@ export default function Viewer({ job, draw, onRect, onCursor }: Props) {
   useEffect(() => {
     if (draw) video.current?.pause()
   }, [draw])
-  function position(e: React.PointerEvent<HTMLDivElement>) {
-    const b = e.currentTarget.getBoundingClientRect()
-    return { x: clamp((e.clientX - b.left) / b.width), y: clamp((e.clientY - b.top) / b.height) }
-  }
   function move(e: React.PointerEvent<HTMLDivElement>) {
-    if (!e.currentTarget.hasPointerCapture(e.pointerId)) return
-    const p = position(e),
-      a = anchor.current
-    if (draw && a) {
-      setRect({
-        x: Math.min(a.x, p.x),
-        y: Math.min(a.y, p.y),
-        w: Math.abs(p.x - a.x),
-        h: Math.abs(p.y - a.y),
-      })
-    } else if (show) setSplit(Math.max(2, Math.min(98, p.x * 100)))
+    if (!show || !e.currentTarget.hasPointerCapture(e.pointerId)) return
+    const b = e.currentTarget.getBoundingClientRect()
+    setSplit(Math.max(2, Math.min(98, clamp((e.clientX - b.left) / b.width) * 100)))
   }
-  const selected = rect || job?.rect
+
+  function seek(t: number) {
+    const el = video.current
+    if (!el) return
+    if (!el.readyState) {
+      const startLoad =
+        pendingSeek.current === null &&
+        el.preload === 'none' &&
+        el.networkState !== HTMLMediaElement.NETWORK_LOADING
+      pendingSeek.current = begin + t
+      setCursor(t)
+      onCursor(begin + t)
+      setLoading(true)
+      if (startLoad) {
+        el.preload = 'metadata'
+        el.load()
+      }
+      return
+    }
+    el.currentTime = begin + t
+    synchronize()
+  }
   function toggle() {
     const el = video.current
     if (!el) return
@@ -102,13 +130,17 @@ export default function Viewer({ job, draw, onRect, onCursor }: Props) {
       el.pause()
       return
     }
-    if (el.currentTime >= end - 0.03) el.currentTime = begin
-    el.play().catch(() => setLost(true))
+    if (el.readyState && el.currentTime >= end - 0.03) seek(0)
+    if (el.readyState < 2) setLoading(true)
+    el.play().catch((err) => {
+      if (err.name !== 'AbortError') setLost(true)
+      setLoading(false)
+    })
   }
   function synchronize() {
     const main = video.current,
       other = after.current
-    if (!main) return
+    if (!main?.readyState) return
     if (main.currentTime >= end && !main.paused) {
       main.pause()
       if (main.currentTime > end) main.currentTime = end
@@ -154,49 +186,65 @@ export default function Viewer({ job, draw, onRect, onCursor }: Props) {
           className="frame"
           style={{ ...frame, cursor: draw ? 'crosshair' : show ? 'ew-resize' : 'default' }}
           onPointerDown={(e) => {
-            if ((!draw && !show) || e.button !== 0) return
+            if (!show || e.button !== 0) return
             e.currentTarget.setPointerCapture(e.pointerId)
-            anchor.current = position(e)
             move(e)
           }}
           onPointerMove={move}
-          onPointerCancel={() => {
-            setRect(null)
-            anchor.current = null
-          }}
-          onPointerUp={(e) => {
-            if (e.currentTarget.hasPointerCapture(e.pointerId))
-              e.currentTarget.releasePointerCapture(e.pointerId)
-            if (draw && rect && job && rect.w * job.width >= 12 && rect.h * job.height >= 12)
-              onRect(rect)
-            anchor.current = null
-            setRect(null)
-          }}
         >
           {movie && !still ? (
-            <video
-              ref={video}
-              src={source}
-              muted={muted}
-              preload="auto"
-              poster={uri(job, 'thumb')}
-              onLoadedMetadata={(e) => {
-                e.currentTarget.currentTime = begin
-              }}
-              onTimeUpdate={synchronize}
-              onSeeked={synchronize}
-              onPlay={() => {
-                setPlaying(true)
-                after.current?.play().catch(() => {})
-              }}
-              onPause={() => {
-                setPlaying(false)
-                after.current?.pause()
+            <>
+              <video
+                ref={video}
+                src={source}
+                muted={muted}
+                preload={job.preview === 'proxy' ? 'none' : 'metadata'}
+                onLoadedMetadata={(e) => {
+                  const t = pendingSeek.current ?? begin
+                  pendingSeek.current = null
+                  if (t) e.currentTarget.currentTime = t
+                }}
+                onLoadedData={() => setLoading(false)}
+                onTimeUpdate={synchronize}
+                onSeeked={() => {
+                  setLoading(false)
+                  synchronize()
+                }}
+                onPlay={() => setPlaying(true)}
+                onWaiting={() => after.current?.pause()}
+                onPlaying={() => {
+                  setLoading(false)
+                  synchronize()
+                  after.current?.play().catch(() => {})
+                }}
+                onPause={() => {
+                  setPlaying(false)
+                  setLoading(false)
+                  after.current?.pause()
+                  synchronize()
+                }}
+                onError={() => setLost(true)}
+              />
+              {!posterFailed && (
+                <img
+                  className="first-frame"
+                  alt="原片首帧"
+                  src={poster}
+                  hidden={!first && !loading}
+                  onLoad={(e) => setBlack(darkFrame(e.currentTarget))}
+                  onError={() => setPosterFailed(true)}
+                />
+              )}
+            </>
+          ) : (
+            <img
+              className={still ? 'first-frame' : undefined}
+              src={still ? poster : source}
+              onLoad={(e) => {
+                if (still) setBlack(darkFrame(e.currentTarget))
               }}
               onError={() => setLost(true)}
             />
-          ) : (
-            <img src={source} onError={() => setLost(true)} />
           )}
           {demo && <canvas ref={pixel} width="94" height="63" className="mosaic-demo" />}
           {canCompare && (
@@ -208,20 +256,39 @@ export default function Viewer({ job, draw, onRect, onCursor }: Props) {
               }}
             >
               {movie ? (
-                <video
-                  muted
-                  ref={after}
-                  onLoadedMetadata={synchronize}
-                  preload="auto"
-                  src={uri(job, 'output')}
-                  onError={() => setLost(true)}
-                />
+                <>
+                  <video
+                    muted
+                    ref={after}
+                    onLoadedMetadata={synchronize}
+                    preload="metadata"
+                    src={uri(job, 'output')}
+                    onError={() => setLost(true)}
+                  />
+                  {!resultPosterFailed && (
+                    <img
+                      className="first-frame"
+                      alt="结果首帧"
+                      hidden={!first}
+                      src={uri(job, 'poster') + '?view=output'}
+                      onError={() => setResultPosterFailed(true)}
+                    />
+                  )}
+                </>
               ) : (
                 <img src={demo ? source : uri(job!, 'output')} onError={() => setLost(true)} />
               )}
             </div>
           )}
-          {still && output && <video className="static-result" src={uri(job, 'output')} controls />}
+          {still && output && (
+            <video
+              className="static-result"
+              preload="metadata"
+              poster={uri(job, 'poster') + '?view=output'}
+              src={uri(job, 'output')}
+              controls
+            />
+          )}
           {show && (
             <>
               <div className="split" style={{ left: split + '%' }}>
@@ -233,21 +300,11 @@ export default function Viewer({ job, draw, onRect, onCursor }: Props) {
               <span className="stamp right">{demo ? '清晰原图' : '修复后'}</span>
             </>
           )}
-          {selected && !output && (
-            <div
-              className="rect"
-              style={{
-                left: selected.x * 100 + '%',
-                top: selected.y * 100 + '%',
-                width: selected.w * 100 + '%',
-                height: selected.h * 100 + '%',
-              }}
-            >
-              <i />
-              <i />
-              <i />
-              <i />
-            </div>
+          {regions.overlay}
+          {!lost && movie && !still && (loading || (first && black && mode !== 'result')) && (
+            <span className="frame-hint">
+              {loading ? '正在准备播放…' : '首帧为黑色，拖动进度条查看后续画面'}
+            </span>
           )}
           {lost && (
             <div className="lost">
@@ -257,16 +314,12 @@ export default function Viewer({ job, draw, onRect, onCursor }: Props) {
           )}
         </div>
       </div>
+      {regions.tools}
       {movie && !still ? (
         <div className="playbar">
           <button className="icon" title={playing ? '暂停' : '播放'} onClick={toggle}>
             {playing ? <Pause /> : <Play />}
           </button>
-          {draw && job?.rect && (
-            <button className="icon" title="清除选区" onClick={() => onRect(null)}>
-              <RotateCcw />
-            </button>
-          )}
           <span>{seconds(cursor)}</span>
           <input
             type="range"
@@ -275,39 +328,26 @@ export default function Viewer({ job, draw, onRect, onCursor }: Props) {
             max={Math.max(0.01, end - begin)}
             step={0.01}
             value={cursor}
-            onChange={(e) => {
-              if (video.current) {
-                video.current.currentTime = Number(e.target.value) + begin
-                synchronize()
-              }
-            }}
+            onChange={(e) => seek(Number(e.target.value))}
           />
           <span>{seconds(end - begin)}</span>
           <button className="icon" onClick={() => setMuted(!muted)} title={muted ? '开启声音' : '静音'}>
             {muted ? <VolumeX /> : <Volume2 />}
           </button>
         </div>
-      ) : (
+      ) : draw && !still ? null : (
         <div className="viewerhint">
-          {demo ? (
-            '拖动分隔线体验对比 · 原创示例，未运行模型'
-          ) : still ? (
-            '当前格式提供静帧预览'
-          ) : draw ? (
-            <>
-              <Scan size={14} /> 在画面上拖动框选，重新拖动可重画
-            </>
-          ) : show ? (
-            '拖动分隔线查看修复前后'
-          ) : (
-            '原始尺寸 ' + job.width + ' × ' + job.height
-          )}
-          {draw && job?.rect && (
-            <button onClick={() => onRect(null)}>
-              <RotateCcw size={12} />
-              清除
-            </button>
-          )}
+          {demo
+            ? '拖动分隔线体验对比 · 原创示例，未运行模型'
+            : still
+              ? output
+                ? '当前格式仅播放修复结果'
+                : black
+                  ? '首帧为黑色，当前格式仅支持静帧预览'
+                  : '当前格式提供首帧预览'
+              : show
+                ? '拖动分隔线查看修复前后'
+                : '原始尺寸 ' + job.width + ' × ' + job.height}
         </div>
       )}
     </section>

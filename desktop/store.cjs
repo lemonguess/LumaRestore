@@ -13,6 +13,9 @@ const VALID_UID = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/
 
 function validate(settings) {
   if ('manual' in settings && typeof settings.manual !== 'boolean') throw new Error('修复范围无效')
+  if (!Number.isInteger(settings.concurrency) || settings.concurrency < 1 || settings.concurrency > 4) {
+    throw new RangeError('任务并发数必须是 1 到 4 之间的整数')
+  }
   if (!RETENTION.includes(settings.retentionDays)) throw new RangeError('无效的临时文件保留天数')
   for (const key of ['workspaceDir', 'outputDir', 'engineDir']) {
     const dir = settings[key]
@@ -154,13 +157,20 @@ class Store {
       )
       this.#transaction(() => {
         const saved = this.#db.prepare('SELECT data FROM preferences WHERE id=1').get()
-        this.#saveSettings({ retentionDays: 0, ...defaults, ...JSON.parse(saved?.data || '{}') })
+        this.#saveSettings({
+          retentionDays: 0,
+          concurrency: 1,
+          ...defaults,
+          ...JSON.parse(saved?.data || '{}'),
+        })
         this.#db.prepare('UPDATE workspaces SET released=? WHERE released IS NULL').run(Date.now())
         for (const job of this.all()) {
           if (ACTIVE.has(job.status))
             this.#write({
               ...job,
               status: 'ready',
+              waitReason: null,
+              ...('retryAt' in job ? { retryAt: null } : {}),
               stage: '上次任务已中断，可重新开始',
               progress: 0,
               eta: null,

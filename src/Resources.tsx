@@ -76,23 +76,29 @@ export function ResourcePanel({
   reading,
   installed,
   running,
+  waiting,
 }: {
   reading: Reading
   installed: boolean
   running: boolean
+  waiting: boolean
 }) {
   const { data, low, missing, pending, rows, refresh } = reading
   const status = !installed
     ? '待配置引擎'
-    : running
-      ? '正在处理'
-      : low.length
-        ? '启动资源不足'
-        : missing
-          ? pending
-            ? '正在读取资源'
-            : '资源信息不完整'
-          : '启动资源充足'
+    : waiting
+      ? running
+        ? '运行中 · 另有任务等待'
+        : '队列等待资源'
+      : running
+        ? '正在处理'
+        : low.length
+          ? '启动资源不足'
+          : missing
+            ? pending
+              ? '正在读取资源'
+              : '资源信息不完整'
+            : '启动资源充足'
   return (
     <section className="gpu" aria-label="本机实时资源">
       <strong>
@@ -128,7 +134,13 @@ export function ResourcePanel({
       ))}
       <div className="readiness">
         <i
-          className={installed && !missing && !low.length && !running ? 'ok' : running ? 'working' : ''}
+          className={
+            installed && !missing && !low.length && !running && !waiting
+              ? 'ok'
+              : running
+                ? 'working'
+                : ''
+          }
         />
         {status}
       </div>
@@ -154,7 +166,7 @@ export function ResourceMessage({ reading, job }: { reading: Reading; job: Job }
           <div>
             <strong>
               <TriangleAlert size={14} />
-              {previous ? '上次因资源不足未启动' : '启动资源不足'}
+              {previous ? '上次因资源不足未完成' : '资源不足，入队后自动等待'}
             </strong>
             <button className="link" onClick={refresh} disabled={pending}>
               刷新
@@ -177,8 +189,8 @@ export function ResourceMessage({ reading, job }: { reading: Reading; job: Job }
         previous && (
           <p className={missing ? 'warn' : 'recovered'} title={history}>
             {missing
-              ? '上次启动时资源不足，暂时无法核实全部余量。'
-              : '上次启动时资源不足，当前已满足启动要求，可以重试。'}
+              ? '上次修复时资源不足，暂时无法核实全部余量。'
+              : '上次修复时资源不足，当前已满足启动要求，可以重试。'}
           </p>
         )
       )}

@@ -121,6 +121,8 @@ function App() {
     job?.status === 'error' ? job.finishedAt : undefined,
   )
   const processing = jobs.filter(busy)
+  const running = processing.filter((j) => j.status === 'running').length
+  const waiting = processing.filter((j) => j.waitReason === 'resources').length
   const ready = list.filter((j) => j.status === 'ready' && (!j.manual || j.rect))
   async function handle<T>(promise: Promise<T>) {
     try {
@@ -242,7 +244,8 @@ function App() {
           <ResourcePanel
             reading={reading}
             installed={state.engineReady}
-            running={jobs.some((j) => j.status === 'running')}
+            running={running > 0}
+            waiting={waiting > 0 && !state.paused}
           />
           <button className="nav" onClick={() => reveal()}>
             <FolderOpen />
@@ -261,6 +264,11 @@ function App() {
           </button>
           <h2>{filter === 'all' ? '修复工作台' : currentFilter.label}</h2>
           <div className="spacer" />
+          <button className="queue-summary" title="设置任务并发数" onClick={() => settings(true)}>
+            <Layers3 size={15} />
+            运行 {running} / {prefs.concurrency}
+            {waiting > 0 && !state.paused && <span>等待资源 {waiting}</span>}
+          </button>
           {(state.paused || processing.length > 0) && (
             <button className="soft" onClick={() => void handle(api.pause(!state.paused))}>
               {state.paused ? <Play /> : <Pause />}
@@ -305,7 +313,7 @@ function App() {
               job={job}
               draw={drawing}
               onCursor={setCursor}
-              onRect={(rect) => edit({ rect })}
+              onRects={(rects) => edit({ rects })}
             />
             <section className={'queue glass' + (folded ? ' folded' : '')}>
               <div className="queuehead">
@@ -357,7 +365,9 @@ function App() {
                           </small>
                         </div>
                         <div
-                          className={'status ' + row.status}
+                          className={
+                            'status ' + row.status + (row.waitReason === 'resources' ? ' waiting' : '')
+                          }
                           title={row.status === 'error' ? '上次失败 · ' + row.stage : row.stage}
                         >
                           {row.status === 'running' ? (
@@ -374,7 +384,11 @@ function App() {
                               <i />
                               {row.status === 'ready' && row.manual && !row.rect
                                 ? '待框选'
-                                : statusName[row.status]}
+                                : row.status === 'queued' && state.paused
+                                  ? '已暂停'
+                                  : row.waitReason === 'resources'
+                                    ? '等待资源'
+                                    : statusName[row.status]}
                             </>
                           )}
                         </div>
@@ -466,8 +480,8 @@ function App() {
               <p className="note">
                 {wantDraw
                   ? job?.rect
-                    ? '框选范围固定，重新拖动可修改。'
-                    : '在预览上拖出矩形，四周留少许余量。'
+                    ? '拖动选区可移动，拖动角点可缩放。'
+                    : '在空白处拖动以添加选区，每项最多 8 个。'
                   : '识别局部马赛克，保留周围画面。'}
               </p>
               <Strength
@@ -533,7 +547,31 @@ function App() {
               </button>
             </div>
             <div className="insfoot">
-              {active && (
+              {job?.status === 'queued' && (
+                <div
+                  className={'queue-note' + (job.waitReason === 'resources' ? ' shortage' : '')}
+                  role="status"
+                >
+                  <strong>
+                    <Clock3 size={14} />
+                    {state.paused
+                      ? '已暂停排队'
+                      : job.waitReason === 'resources'
+                        ? '等待资源'
+                        : '排队中'}
+                  </strong>
+                  <p>
+                    {state.paused
+                      ? '继续队列后会重新检查资源。'
+                      : job.waitReason === 'resources'
+                        ? job.retryAt
+                          ? job.stage + ' · ' + new Date(job.retryAt).toLocaleTimeString()
+                          : job.stage + '。资源充足后自动开始。'
+                        : '轮到此任务时自动检查内存和显存。'}
+                  </p>
+                </div>
+              )}
+              {job?.status === 'running' && (
                 <div className="live">
                   <div>
                     <strong>{job.stage}</strong>
@@ -600,7 +638,7 @@ function App() {
                 ) : (
                   <>
                     <Sparkles />
-                    {queueLabel(processing.length)}
+                    {processing.length || reading.low.length ? '加入队列' : '开始修复'}
                   </>
                 )}
               </button>
@@ -624,8 +662,5 @@ function App() {
       )}
     </div>
   )
-}
-function queueLabel(n: number) {
-  return n ? '加入队列' : '开始修复'
 }
 createRoot(document.getElementById('root')!).render(<App />)

@@ -1,6 +1,7 @@
 export type Rect = { x: number; y: number; w: number; h: number }
 export type Sensitivity = 'low' | 'normal' | 'high'
 export type Preferences = {
+  concurrency: number
   manual: boolean
   engineDir: string
   workspaceDir: string
@@ -37,9 +38,12 @@ export type Job = {
   start: number
   clipDuration: number
   rect: Rect | null
+  rects?: Rect[]
+  waitReason?: 'resources' | null
+  retryAt?: number | null
 }
 export type Patch = Partial<
-  Pick<Job, 'manual' | 'strength' | 'sensitivity' | 'start' | 'clipDuration' | 'rect'>
+  Pick<Job, 'manual' | 'strength' | 'sensitivity' | 'start' | 'clipDuration' | 'rect' | 'rects'>
 >
 export type Snapshot = { jobs: Job[]; settings: Preferences; paused: boolean; engineReady: boolean }
 export type Capacity = { free: number; total: number }
@@ -74,7 +78,7 @@ declare global {
   }
 }
 export const api = window.studio
-export const uri = (job: Job, variant: 'thumb' | 'source' | 'output') =>
+export const uri = (job: Job, variant: 'thumb' | 'source' | 'output' | 'poster') =>
   '/media/' + job.id + '/' + variant
 export const seconds = (n: number) =>
   [...(n >= 3600 ? [Math.floor(n / 3600)] : []), Math.floor(n / 60) % 60, Math.floor(n % 60)]

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import errno
 import gc
+import hashlib
 import json
 import math
 import os
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import time
 import traceback
+from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -31,10 +33,45 @@ VERSION = "ltx-v1.2"
 HIDDEN = getattr(sp, "CREATE_NO_WINDOW", 0)
 LOCAL_VIDEO = ["-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,avi,mpeg,mpegts,asf,flv,webm,ogg,mxf"]
 Box = tuple[int, int, int, int]  # left, top, right, bottom (exclusive)
+Rect = tuple[float, float, float, float]  # normalized x, y, width, height
+MAX_REGIONS = 8
 
 
 class JobError(Exception):
     """An actionable message safe to show in the desktop UI."""
+
+
+class ResourceShortage(JobError):
+    """A temporary shortage that can be retried by the queue."""
+
+
+@contextmanager
+def cache_guard(weights, category):
+    """Only one initializer per installed cache. Process exit closes the Windows handle."""
+    if os.name != "nt":
+        yield
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateMutexW
+    create.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
+    create.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    key = hashlib.sha256(os.fsencode(os.path.normcase(weights.resolve()))).hexdigest()
+    # The name itself is the reservation. Never hold GPU resources waiting for another worker.
+    ctypes.set_last_error(0)
+    handle = create(None, False, f"Local\\LumaRestore-{key}-{category}")
+    code = ctypes.get_last_error()
+    if not handle:
+        raise JobError("无法保护引擎缓存，请检查当前 Windows 会话。") from ctypes.WinError(code)
+    try:
+        if code == 183:  # ERROR_ALREADY_EXISTS
+            raise ResourceShortage("其他任务正在进行引擎初始化，请等待缓存准备完成。")
+        yield
+    finally:
+        kernel.CloseHandle(handle)
 
 
 def number(value, label, minimum=0, maximum=math.inf):
@@ -50,12 +87,16 @@ class Job:
     output: Path
     workspace: Path
     engine: Path
-    rect: tuple[float, float, float, float] | None
+    rects: tuple[Rect, ...]
     strength: float
     start: float
     duration: float
     sensitivity: str
     gpu_memory: float
+
+    @property
+    def rect(self):
+        return self.rects[0] if self.rects else None
 
     @property
     def weights(self):
@@ -87,18 +128,22 @@ class Job:
             raise JobError("输出目录或临时目录不存在。")
         if not (engine / "python.exe").is_file() or not (engine / "models" / VERSION).is_dir():
             raise JobError("未找到 Kukkiri 运行环境或 Kiyo-LTX v1.2 模型。")
-        rect = obj.get("rect")
-        if rect is not None:
+        values = obj.get("rects", [obj["rect"]] if obj.get("rect") is not None else [])
+        if not isinstance(values, list) or len(values) > MAX_REGIONS:
+            raise JobError(f"选区列表无效，最多支持 {MAX_REGIONS} 个选区。")
+        rects = []
+        for rect in values:
             if not isinstance(rect, dict):
                 raise JobError("无法读取选区。")
             rect = tuple(number(rect.get(k), "选区", 0, 1) for k in "xywh")
             x, y, w, h = rect
             if not w or not h or x+w > 1.000001 or y+h > 1.000001:
                 raise JobError("请选择画面内的有效区域。")
+            rects.append(rect)
         sensitivity = obj.get("sensitivity", "normal")
         if sensitivity not in ("low", "normal", "high"):
             raise JobError("请重新选择检测灵敏度。")
-        return cls(kind, source, output, workspace, engine, rect,
+        return cls(kind, source, output, workspace, engine, tuple(rects),
                    number(obj.get("strength", 0.9), "修复强度", 0, 2),
                    number(obj.get("start", 0), "开始时间"),
                    number(obj.get("duration", 0), "片段时长"), sensitivity,
@@ -150,13 +195,11 @@ def startup_budget(job, status):
             short.append(f"{label} {available:.2f} GiB（至少需要 {required:g} GiB）")
     reserve = 0.6
     if job.gpu_memory and job.gpu_memory < round(minimum - reserve, 1):
-        short.append(f"显存预算过低，请将预算调至至少 {minimum - reserve:g} GiB")
-    if short:
-        if missing:
-            short.append("无法读取" + "、".join(missing))
-        raise JobError("启动资源不足，" + "，".join(short) + "。请释放相应资源后重试。")
+        raise JobError(f"启动资源不足，显存预算过低，请将预算调至至少 {minimum - reserve:g} GiB。")
     if missing:
         raise JobError("无法读取" + "、".join(missing) + "，请检查系统和 NVIDIA 驱动后重试。")
+    if short:
+        raise ResourceShortage("启动资源不足，" + "，".join(short) + "。请释放相应资源后重试。")
     free = status["gpu"]["free"]
     return min(job.gpu_memory or free, free - reserve)
 
@@ -172,10 +215,8 @@ def prepare_gpu(job):
         # Separate detection, LTX and compositing so the models do not compete for VRAM.
         os.environ["KUKKIRI_LTX_STAGED"] = "1"
     import torch
-    from kukkiri import limits, weights
+    from kukkiri import limits
 
-    if weights.missing(job.weights, VERSION):
-        raise JobError("本地模型文件不完整，请检查 Kukkiri 的 models 文件夹。")
     if not torch.cuda.is_available():
         raise JobError("Kiyo-LTX 无法使用 CUDA，请检查 NVIDIA 驱动。")
     limits.apply()
@@ -189,6 +230,14 @@ def load_ltx(job, budget):
     blocks = max(0, min(42, int((budget - 8.5) / 0.30)))
     return LtxRestorer(job.weights, compile=False, resident_blocks=blocks, map_blocks=True,
                        strength=job.strength, version=VERSION, low_memory=budget < 12)
+
+
+def release_unused_gpu():
+    # Encoding high-resolution results can take a while. Let another worker use cached VRAM.
+    torch = sys.modules.get("torch")
+    if torch is not None and torch.cuda.is_initialized():
+        gc.collect()
+        torch.cuda.empty_cache()
 
 
 def selected_box(rect, size, *, video=False) -> Box:
@@ -246,8 +295,9 @@ def detect_image(job, image):
     scaled = ImageOps.contain(image, (2048, 2048)) if max(image.size) > 2048 else image
     confidence = (0.2 if image.height < 720 else 0.35) * RESTORE_SENSITIVITY[job.sensitivity]
     directory = restore_detector_dir(job.weights, VERSION)
-    detector = CensorDetector(detector_checkpoint(directory), size=detector_size(VERSION),
-                              threshold=confidence, device="cuda")
+    with cache_guard(job.weights, "detector"):
+        detector = CensorDetector(detector_checkpoint(directory), size=detector_size(VERSION),
+                                  threshold=confidence, device="cuda")
     frame = np.ascontiguousarray(np.asarray(scaled)[:, :, ::-1])
     detections = detector.detect_frames_fast([frame], batch_size=1)[0]
     return detected_boxes(detections, scaled.size, image.size)
@@ -307,18 +357,15 @@ def restore_image(job, destination, progress):
             image = upright.convert("RGB")
     except (UnidentifiedImageError, Image.DecompressionBombError, OSError) as exc:
         raise JobError("无法读取这张图片，请使用有效的 PNG、JPEG 或 WebP 静态图片。") from exc
-    regions = [(selected_box(job.rect, image.size), None)] if job.rect else None
+    regions = [(selected_box(rect, image.size), None) for rect in job.rects]
     progress(8, "检查显存和模型")
     budget = prepare_gpu(job)
-    if regions is None:
+    if not regions:
         progress(14, "检测图片中的马赛克")
         regions = detect_image(job, image)
         if not regions:
             raise JobError("未检测到可修复的马赛克，请手动框选需要修复的区域。")
-        import torch
-
-        gc.collect()
-        torch.cuda.empty_cache()
+        release_unused_gpu()
     progress(25, "加载 Kiyo-LTX v1.2")
     model = load_ltx(job, budget)
     result = image.copy()
@@ -329,6 +376,8 @@ def restore_image(job, destination, progress):
         if mask is not None:
             weight = ImageChops.multiply(weight, mask)
         result.paste(patch, box, weight)
+    del model
+    release_unused_gpu()
     progress(94, "融合选区并保存图片")
     if alpha is not None:
         result.putalpha(alpha)
@@ -386,14 +435,12 @@ def transcode(job, args, progress, stage, start, end, length):
     progress(end, stage)
 
 
-def restore_clip(job, source, destination, count, budget, progress):
+def restore_clip(model, source, destination, count, on_frame):
     """Bounded clip streaming, including overlap handling in the installed runtime."""
     import av
     import torch
     from kukkiri import full_frame
 
-    progress(14, "加载 Kiyo-LTX v1.2")
-    model = load_ltx(job, budget)
     with av.open(str(source)) as src, av.open(str(destination), mode="w") as dst:
         stream = src.streams.video[0]
         stream.thread_count = 2
@@ -410,18 +457,13 @@ def restore_clip(job, source, destination, count, budget, progress):
             def release(self, _):
                 pass
 
-        progress(18, "修复首批画面")
-        started = time.monotonic()
-
         def write(i, tensor):
             f = av.VideoFrame.from_ndarray(tensor.numpy(), format="bgr24")
             f.pts = i
             dst.mux(enc.encode(f))
             done = i+1
             if done % 12 == 0 or done == count:
-                fps = done / max(time.monotonic() - started, 0.001)
-                progress(18 + 67 * done/count, f"修复视频选区 {done} / {count} 帧",
-                         fps=fps, eta=(count-done)/fps)
+                on_frame(done)
 
         completed = full_frame.restore(Frames(), model, write)
         dst.mux(enc.encode())
@@ -431,18 +473,27 @@ def restore_clip(job, source, destination, count, budget, progress):
 
 def restore_auto(job, source, destination, progress):
     from kukkiri.cli import RESTORE_SENSITIVITY
-    from kukkiri.remaster import RemasterConfig, remaster
+    from kukkiri.remaster import RemasterConfig, STAGED_SPANS, remaster
     from kukkiri.weights import detector_size
 
     cfg = RemasterConfig(ltx=True, version=VERSION, detector_size=detector_size(VERSION),
                          ltx_strength=job.strength, sensitivity=job.sensitivity, max_fps=0.0,
                          threshold_scale=RESTORE_SENSITIVITY[job.sensitivity])
-    stages = {"prepare": "初始化自动修复", "detect": "检测并跟踪马赛克", "ltx": "修复较大区域",
+    stages = {"detect": "检测并跟踪马赛克", "ltx": "修复较大区域",
               "remaster": "修复细节并合成视频", "remux": "封装视频"}
     first = {}
 
     def update(event):
-        stage = stages.get(event.stage, "加载修复模型" if event.pct else stages["prepare"])
+        # In Kukkiri 0.19.9 staged mode these callbacks bracket detector and TensorRT
+        # initialization. No shared-cache lock is held during the long LTX pass.
+        guard.close()
+        stage = stages.get(event.stage, "加载修复模型")
+        if event.stage == "preparing" and event.pct == 0:
+            guard.enter_context(cache_guard(job.weights, "detector"))
+            stage = "初始化检测引擎"
+        elif event.stage == "preparing" and event.pct >= STAGED_SPANS["remaster"][0]:
+            guard.enter_context(cache_guard(job.weights, "primary"))
+            stage = "初始化合成引擎"
         fps = None
         if event.stage in ("detect", "remaster"):
             now = time.monotonic()
@@ -451,13 +502,62 @@ def restore_auto(job, source, destination, progress):
                 fps = (event.frames_done-n0)/(now-t0)
         progress(12 + 0.83 * event.pct, stage, fps=fps, eta=event.eta_s)
 
-    result = remaster(source, destination, job.weights, config=cfg, ffmpeg=str(job.ffmpeg),
-                      progress=update, scratch=destination.parent)
+    with ExitStack() as guard:
+        result = remaster(source, destination, job.weights, config=cfg, ffmpeg=str(job.ffmpeg),
+                          progress=update, scratch=destination.parent)
     if not result.frames_touched:
         raise JobError("未检测到可修复的马赛克，请提高灵敏度或手动框选。")
 
 
-def restore_video(job, destination, progress):
+def restore_regions(job, folder, boxes, size, original, base, budget, length, progress):
+    """Decode the source once for all crops. Only the masked patches enter the final encode."""
+    n = len(boxes)
+    branches = "".join(f"[src{i}]" for i in range(n))
+    extract = [f"[0:V:0]{base},split={n}{branches}"]
+    combine = [f"[0:V:0]{base}[bg0]"]
+    outputs, inputs, clips = [], [], []
+    for i, (l, t, r, b) in enumerate(boxes):
+        x, y, right, bottom = context_box((l, t, r, b), size, video=True)
+        cw, ch, w, h = right-x, bottom-y, r-l, b-t
+        sw, sh = model_size(cw, ch, budget)
+        crop, restored, matte = folder/f"crop{i}.mp4", folder/f"restored{i}.mp4", folder/f"mask{i}.png"
+        clips.append((crop, restored))
+        extract.append(f"[src{i}]crop={cw}:{ch}:{x}:{y},scale={sw}:{sh}:flags=lanczos,setsar=1[out{i}]")
+        outputs.extend(["-map", f"[out{i}]", "-an", "-c:v", "libx264", "-threads", "2",
+                        "-pix_fmt", "yuv420p", "-crf", "12", "-preset", "veryfast", crop])
+        feather(w, h).save(matte)
+        inputs.extend(["-threads", "1", "-i", restored, "-threads", "1", "-i", matte])
+        combine.extend([f"[{2*i+1}:v]scale={cw}:{ch}:flags=lanczos,crop={w}:{h}:{l-x}:{t-y},setsar=1[p{i}]",
+                        f"[p{i}][{2*i+2}:v]alphamerge[fg{i}]",
+                        f"[bg{i}][fg{i}]overlay={l}:{t}:eof_action=pass[bg{i+1}]"])
+    transcode(job, [*original, "-filter_complex", ";".join(extract), *outputs],
+              progress, "提取选区和周围画面", 5, 12, length)
+    expected = probe(job, clips[0][0]).frames
+    if expected < 2:
+        raise JobError("片段不足两帧，请增加时长。")
+    progress(14, "加载 Kiyo-LTX v1.2")
+    model = load_ltx(job, prepare_gpu(job))
+    started = time.monotonic()
+    for i, (crop, restored) in enumerate(clips):
+        label = f"修复视频选区 {i+1} / {n}"
+        progress(18 + 67 * i/n, label)
+
+        def advance(done):
+            total = i*expected + done
+            fps = total / max(time.monotonic() - started, 0.001)
+            progress(18 + 67 * total/(n*expected), f"{label} · {done} / {expected} 帧",
+                     fps=fps, eta=(n*expected-total)/fps)
+
+        restore_clip(model, crop, restored, expected, advance)
+        if probe(job, restored).frames != expected:
+            raise JobError(f"第 {i+1} 个选区帧数不一致，已停止合成以避免错位。")
+        crop.unlink()
+    del model
+    release_unused_gpu()
+    return expected, [*inputs, "-filter_complex", ";".join(combine), "-map", f"[bg{n}]"]
+
+
+def restore_video(job, destination, progress, initial_budget=None):
     progress(2, "读取视频信息")
     info = probe(job, job.source)
     if job.start >= info.duration:
@@ -465,9 +565,7 @@ def restore_video(job, destination, progress):
     length = min(job.duration or info.duration, info.duration - job.start)
     if length * info.rate < 1.5:
         raise JobError("视频片段太短，请增加时长。")
-    selection = selected_box(job.rect, info.size, video=True) if job.rect else None
-    progress(4, "检查显存和模型")
-    budget = prepare_gpu(job)
+    boxes = [selected_box(rect, info.size, video=True) for rect in job.rects]
     d = destination.parent
     full = job.start == 0 and length == info.duration
     # Seeking to 0 can discard the AAC encoder priming packet even when copying the full track.
@@ -479,28 +577,10 @@ def restore_video(job, destination, progress):
     audio = ["-c:a", "copy"] if keep else ["-c:a", "aac", "-b:a", "192k"]
     metadata = ["-movflags", "+faststart", "-metadata", "comment=AI-generated regions | Kiyo-LTX v1.2"]
     expected = None
-    if selection:
-        l, t, r, b = selection
-        x, y, right, bottom = context_box(selection, info.size, video=True)
-        cw, ch, w, h = right-x, bottom-y, r-l, b-t
-        sw, sh = model_size(cw, ch, budget)
-        crop, restored, matte = d / "crop.mp4", d / "restored.mp4", d / "mask.png"
-        transcode(job, [*original, "-map", "0:V:0", "-an", "-vf",
-                        f"{base},crop={cw}:{ch}:{x}:{y},scale={sw}:{sh}:flags=lanczos,setsar=1",
-                        *h264, "-crf", "12", "-preset", "veryfast", crop],
-                  progress, "提取选区和周围画面", 5, 12, length)
-        expected = probe(job, crop).frames
-        if expected < 2:
-            raise JobError("片段不足两帧，请增加时长。")
-        restore_clip(job, crop, restored, expected, budget, progress)
-        if probe(job, restored).frames != expected:
-            raise JobError("选区帧数不一致，已停止合成以避免错位。")
-        feather(w, h).save(matte)
-        graph = (f"[0:V:0]{base}[bg];[1:v]scale={cw}:{ch}:flags=lanczos,"
-                 f"crop={w}:{h}:{l-x}:{t-y},setsar=1[patch];"
-                 f"[patch][2:v]alphamerge[fg];[bg][fg]overlay={l}:{t}:eof_action=pass[out]")
-        transcode(job, [*original, "-i", restored, "-i", matte, "-filter_complex", graph,
-                        "-map", "[out]", "-map", "0:a?", *h264, "-preset", "fast", "-crf", "16",
+    if boxes:
+        expected, layers = restore_regions(job, d, boxes, info.size, original, base,
+                                           initial_budget or job.gpu_memory, length, progress)
+        transcode(job, [*original, *layers, "-map", "0:a?", *h264, "-preset", "fast", "-crf", "16",
                         *audio, *metadata, destination], progress, "合成选区与原声音轨", 86, 98, length)
     else:
         # Trim accurately, not at a preceding keyframe. Bake display rotation into the detector input.
@@ -512,7 +592,9 @@ def restore_video(job, destination, progress):
                       progress, "准备所选片段", 5, 11, length)
         progress(12, "初始化自动修复")
         repaired = d / "auto.mp4"
+        prepare_gpu(job)
         restore_auto(job, source, repaired, progress)
+        release_unused_gpu()
         transcode(job, ["-i", repaired, *original, "-map", "0:V:0", "-map", "1:a?", "-c:v", "copy",
                         *audio, *metadata, destination], progress, "保留原声音轨", 95, 98, length)
     progress(99, "校验输出视频")
@@ -585,6 +667,16 @@ def publish(source, output):
 
 
 def run(job, progress):
+    from kukkiri import weights
+
+    progress(1, "检查启动资源")
+    if weights.missing(job.weights, VERSION):
+        raise JobError("本地模型文件不完整，请检查 Kukkiri 的 models 文件夹。")
+    if job.kind == "video" and not (job.ffmpeg.is_file() and job.ffmpeg.with_name("ffprobe.exe").is_file()):
+        raise JobError("找不到 FFmpeg 或 FFprobe，请检查本地安装。")
+    # No crop extraction, image expansion or model initialization until this check passes.
+    # Check again just before torch loads, since other jobs may have started meanwhile.
+    budget = startup_budget(job, luma_resources.snapshot())
     with tempfile.TemporaryDirectory(dir=job.workspace, prefix="media-", ignore_cleanup_errors=True) as tmp:
         folder = Path(tmp)
         configure(job, folder)
@@ -592,7 +684,7 @@ def run(job, progress):
         if job.kind == "image":
             restore_image(job, result, progress)
         else:
-            restore_video(job, result, progress)
+            restore_video(job, result, progress, budget)
         if not result.is_file() or not result.stat().st_size:
             raise JobError("未能生成有效文件。")
         publish(result, job.output)
@@ -611,11 +703,43 @@ def error_message(exc):
     if isinstance(exc, json.JSONDecodeError):
         return "任务配置无法解析，请重新创建任务。"
     detail = str(exc).lower()
-    if isinstance(exc, MemoryError) or any(s in detail for s in ("out of memory", "memoryerror", "1455")):
-        return "显存或系统内存不足，请等其他渲染结束后重试，或缩小选区。"
     if "no space" in detail or "not enough disk" in detail:
         return "临时目录或输出目录磁盘空间不足。"
     return f"修复失败，请检查媒体文件及 Kukkiri 环境。{type(exc).__name__} {str(exc)[:180]}"
+
+
+def memory_failure(exc):
+    # Avoid importing torch during preflight. Recognize its OOM type and wrappers used by
+    # CUDA, PyTorch and Kukkiri. Never infer memory pressure from arbitrary path digits.
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, MemoryError) or type(exc).__name__ == "OutOfMemoryError":
+            return True
+        if isinstance(exc, OSError) and (exc.errno == errno.ENOMEM or getattr(exc, "winerror", 0) in (8, 14, 1450, 1455)):
+            return True
+        if type(exc) is OSError and "[winerror 1455]" in str(exc).lower():
+            return True
+        if isinstance(exc, (RuntimeError, ImportError)) or type(exc).__name__ == "Explained":
+            detail = str(exc).lower()
+            if any(marker in detail for marker in (
+                "out of memory", "outofmemoryerror", "cuda_error_out_of_memory",
+                "cudaerrormemoryallocation", "not enough gpu memory", "ran out of system memory",
+                "gb of gpu memory to restore", "gb of free system memory for its frames",
+                "cannot allocate memory", "can't allocate memory", "std::bad_alloc", "[winerror 1455]",
+                "cublas_status_alloc_failed", "cudnn_status_alloc_failed",
+            )):
+                return True
+        exc = exc.__cause__
+    return False
+
+
+def error_payload(exc):
+    if isinstance(exc, ResourceShortage):
+        return {"error": str(exc), "code": "resource_shortage"}
+    if memory_failure(exc):
+        return {"error": "运行时显存或系统内存不足，请等待可用资源恢复后重试。", "code": "resource_shortage"}
+    return {"error": error_message(exc)}
 
 
 def main():
@@ -636,7 +760,7 @@ def main():
         return 0
     except Exception as exc:
         traceback.print_exc(file=sys.stderr)
-        emit({"error": error_message(exc)})
+        emit(error_payload(exc))
         return 1
     finally:
         protocol.close()

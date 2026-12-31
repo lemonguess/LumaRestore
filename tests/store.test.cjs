@@ -5,6 +5,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
 const { randomUUID } = require('node:crypto')
+const { DatabaseSync } = require('node:sqlite')
 const { Store } = require('../desktop/store.cjs')
 
 const DAY = 86_400_000
@@ -47,7 +48,7 @@ function setup(t) {
       ...extra,
     })
   }
-  return { root, defaults, store: reopen(), reopen, add }
+  return { root, db, defaults, store: reopen(), reopen, add }
 }
 
 test('round-trips nested task data, recovers interrupted tasks and preserves creation order', (t) => {
@@ -62,7 +63,14 @@ test('round-trips nested task data, recovers interrupted tasks and preserves cre
     previews: ['a', 'b'],
     strength: 0.83,
   })
-  const second = add({ status: 'queued', createdAt: 10, kind: 'image' })
+  const second = add({
+    status: 'queued',
+    waitReason: 'resources',
+    retryAt: Date.now() + 7_000,
+    createdAt: 10,
+    kind: 'image',
+  })
+  assert.equal(store.get(second.id).waitReason, 'resources')
   const failed = add({ status: 'error', createdAt: 40, error: 'No input' })
   const cancelled = add({ status: 'cancelled', createdAt: 50 })
   assert.throws(() => add({ id: done.id }))
@@ -74,6 +82,7 @@ test('round-trips nested task data, recovers interrupted tasks and preserves cre
     {
       ...updated,
       status: 'ready',
+      waitReason: null,
       stage: '上次任务已中断，可重新开始',
       progress: 0,
       eta: null,
@@ -82,6 +91,8 @@ test('round-trips nested task data, recovers interrupted tasks and preserves cre
     {
       ...second,
       status: 'ready',
+      waitReason: null,
+      retryAt: null,
       stage: '上次任务已中断，可重新开始',
       progress: 0,
       eta: null,
@@ -101,7 +112,7 @@ test('round-trips nested task data, recovers interrupted tasks and preserves cre
 
 test('settings persist atomically and only supported retention intervals enable cleanup', (t) => {
   const { defaults, store, reopen } = setup(t)
-  assert.deepEqual(store.settings(), defaults)
+  assert.deepEqual(store.settings(), { ...defaults, concurrency: 1 })
   for (const retentionDays of [0, 1, 3, 7, 14, 30, 60, 90]) {
     assert.equal(store.configure({ retentionDays }).retentionDays, retentionDays)
   }
@@ -110,7 +121,30 @@ test('settings persist atomically and only supported retention intervals enable 
   }
   assert.throws(() => store.configure({ workspaceDir: '../escape' }))
   assert.throws(() => store.configure({ unexpected: true }))
-  assert.deepEqual(reopen().settings(), { ...defaults, retentionDays: 90 })
+  assert.deepEqual(reopen().settings(), { ...defaults, concurrency: 1, retentionDays: 90 })
+})
+
+test('legacy preferences default to one task and only integer concurrency limits 1–4 persist', (t) => {
+  const { db, defaults, store, reopen } = setup(t)
+  store.close()
+  const legacy = { ...defaults, manual: true, retentionDays: 14 }
+  const database = new DatabaseSync(db)
+  try {
+    database.prepare('UPDATE preferences SET data=? WHERE id=1').run(JSON.stringify(legacy))
+  } finally {
+    database.close()
+  }
+  let current = reopen()
+  assert.deepEqual(current.settings(), { ...legacy, concurrency: 1 })
+  for (const concurrency of [1, 2, 3, 4]) {
+    assert.equal(current.configure({ concurrency }).concurrency, concurrency)
+    current = reopen()
+    assert.deepEqual(current.settings(), { ...legacy, concurrency })
+  }
+  for (const concurrency of [-1, 0, 1.5, 5, NaN, Infinity, '2', null, undefined, true]) {
+    assert.throws(() => current.configure({ concurrency, manual: false }), /任务并发数/)
+  }
+  assert.deepEqual(reopen().settings(), { ...legacy, concurrency: 4 })
 })
 
 test('each run is isolated, survives history removal and respects historical workspace roots', (t) => {

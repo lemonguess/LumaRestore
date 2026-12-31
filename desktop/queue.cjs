@@ -5,6 +5,7 @@ const { randomUUID } = require('node:crypto')
 const { spawn, execFile } = require('node:child_process')
 const { createInterface } = require('node:readline')
 const { EventEmitter } = require('node:events')
+const { probeResources, planStart } = require('./resources.cjs')
 
 function number(value, min, max) {
   if (!Number.isFinite(value) || value < min || value > max) throw Error('参数超出范围')
@@ -15,19 +16,19 @@ function parameters(job, patch) {
   if ('manual' in patch) {
     if (typeof patch.manual !== 'boolean') throw Error('修复范围无效')
     result.manual = patch.manual
-    if (!patch.manual) result.rect = null
   }
-  if ('rect' in patch) {
-    if (patch.rect === null) result.rect = null
-    else {
-      const { x, y, w, h } = patch.rect
-      result.rect = {
-        x: number(x, 0, 1),
-        y: number(y, 0, 1),
-        w: number(w, 12 / job.width, 1.000001 - x),
-        h: number(h, 12 / job.height, 1.000001 - y),
-      }
-    }
+  if ('rects' in patch || 'rect' in patch || patch.manual === false) {
+    const input = 'rects' in patch ? patch.rects : patch.rect == null ? [] : [patch.rect]
+    if (!Array.isArray(input) || input.length > 8) throw Error('每个任务最多支持 8 个选区')
+    const rects = input.map(({ x, y, w, h }) => ({
+      x: number(x, 0, 1),
+      y: number(y, 0, 1),
+      w: number(w, 12 / job.width, 1.000001 - x),
+      h: number(h, 12 / job.height, 1.000001 - y),
+    }))
+    if (patch.manual === false && rects.length) throw Error('自动模式不能同时指定选区')
+    result.rect = rects[0] ?? null
+    if ('rects' in patch || job.rects !== undefined) result.rects = rects
   }
   if ('strength' in patch) result.strength = number(patch.strength, 0.7, 1.2)
   if ('sensitivity' in patch) {
@@ -95,6 +96,7 @@ function callWorker(engineDir, worker, config, report, register) {
       },
     })
     register(() => endTree(child))
+    let codeName = null
     let error = '',
       tail = ''
     child.on('error', reject)
@@ -111,25 +113,46 @@ function callWorker(engineDir, worker, config, report, register) {
         return
       }
       if (!event || typeof event !== 'object') return
-      if (typeof event.error === 'string') error = event.error.slice(0, 500)
+      if (typeof event.error === 'string') {
+        error = event.error.slice(0, 500)
+        codeName = event.code
+      }
       if (Number.isFinite(event.progress) || event.stage) report(event)
     })
     child.on('close', (code) =>
       code === 0 && !error
         ? resolve()
-        : reject(Error(error || tail.trim() || '引擎已退出，请检查设置和可用显存')),
+        : reject(
+            Object.assign(Error(error || tail.trim() || '引擎已退出，请检查设置和可用显存'), {
+              code: codeName,
+            }),
+          ),
     )
   })
 }
 class Queue extends EventEmitter {
-  constructor(store, worker, run = callWorker) {
+  constructor(
+    store,
+    worker,
+    run = callWorker,
+    { readResources = probeResources, recheckMs = 7000 } = {},
+  ) {
     super()
     this.store = store
     this.worker = worker
     this.run = run
-    this.active = null
+    this.readResources = readResources
+    this.recheckMs = recheckMs
+    this.running = new Map()
+    this.tickets = new Map()
+    this.checking = false
+    this.timer = null
+    this.again = false
     this.paused = false
     this.stopping = false
+  }
+  get active() {
+    return this.running.values().next().value ?? null
   }
   notify() {
     this.emit('change')
@@ -157,6 +180,7 @@ class Queue extends EventEmitter {
       sensitivity,
       manual,
       rect: null,
+      rects: [],
       start: 0,
       clipDuration: 0,
     })
@@ -180,6 +204,8 @@ class Queue extends EventEmitter {
     const now = Date.now()
     const copy = this.store.insert({
       ...job,
+      waitReason: null,
+      retryAt: null,
       id: randomUUID(),
       createdAt: now,
       updatedAt: now,
@@ -202,7 +228,10 @@ class Queue extends EventEmitter {
     if (jobs.some((j) => j.manual && !j.rect)) throw Error('请先在预览画面上拖动框选修复范围')
     for (const job of jobs) {
       if (!['ready', 'cancelled', 'error'].includes(job.status)) continue
+      this.tickets.set(job.id, { id: job.id, retries: 0, retryAt: 0 })
       this.store.update(job.id, {
+        waitReason: null,
+        retryAt: null,
         status: 'queued',
         progress: 0,
         stage: '等待处理',
@@ -217,6 +246,7 @@ class Queue extends EventEmitter {
   }
   pause(value) {
     this.paused = !!value
+    if (this.paused) clearTimeout(this.timer)
     this.notify()
     if (!this.paused) this.pump()
   }
@@ -228,30 +258,137 @@ class Queue extends EventEmitter {
   }
   cancel(id) {
     const job = this.require(id)
-    if (this.active?.id === id) {
-      this.active.cancelled = true
-      this.active.stop?.()
-    } else if (job.status === 'queued') this.store.update(id, { status: 'cancelled', stage: '已取消' })
+    const current = this.running.get(id)
+    if (current) {
+      if (!current.cancelled) {
+        current.cancelled = true
+        current.stop?.()
+      }
+    } else if (job.status === 'queued') {
+      this.tickets.delete(id)
+      this.store.update(id, {
+        status: 'cancelled',
+        stage: '已取消',
+        waitReason: null,
+        retryAt: null,
+        finishedAt: Date.now(),
+      })
+    }
     this.notify()
+    if (!this.stopping) this.pump()
   }
   shutdown() {
     this.stopping = true
-    if (this.active) this.cancel(this.active.id)
+    clearTimeout(this.timer)
+    for (const id of this.running.keys()) this.cancel(id)
   }
+  wakeIn(ms) {
+    clearTimeout(this.timer)
+    if (this.paused || this.stopping) return
+    this.timer = setTimeout(() => this.pump(), ms)
+    this.timer.unref()
+  }
+  waitForResources(job, reason) {
+    const stage = reason + '，将自动复查'
+    if (job.stage !== stage || job.waitReason !== 'resources') {
+      this.store.update(job.id, { stage, waitReason: 'resources', retryAt: null })
+      this.notify()
+    }
+    this.wakeIn(this.recheckMs)
+  }
+
+  // A single dispatcher serializes asynchronous resource checks. Workers run
+  // independently. Ticket identity protects against cancel/requeue during a probe.
   async pump() {
-    if (this.active || this.paused || this.stopping) return
-    const job = this.store.all().find((j) => j.status === 'queued')
-    if (!job) return
+    clearTimeout(this.timer)
+    if (this.paused || this.stopping) return
+    if (this.checking) {
+      this.again = true
+      return
+    }
+    this.checking = true
+    try {
+      while (!this.stopping && !this.paused) {
+        const settings = this.store.settings()
+        if (this.running.size >= (settings.concurrency ?? 1)) break
+        const ticket = Array.from(this.tickets.values()).find((t) => !this.running.has(t.id))
+        if (!ticket) break
+        const job = this.store.get(ticket.id)
+        if (!job || job.status !== 'queued') {
+          this.tickets.delete(ticket.id)
+          continue
+        }
+        if (ticket.retryAt > Date.now()) {
+          this.wakeIn(ticket.retryAt - Date.now())
+          break
+        }
+        const installed = checkEngine(settings.engineDir)
+        let validInput = false
+        try {
+          validInput = fs.statSync(job.source).isFile()
+        } catch {
+          /* Unreadable files must not block the queue. */
+        }
+        if (!installed || !validInput) {
+          this.tickets.delete(ticket.id)
+          this.store.update(job.id, {
+            status: 'error',
+            stage: installed ? '原文件不存在或无法读取' : '本地引擎文件不完整',
+            finishedAt: Date.now(),
+            waitReason: null,
+          })
+          this.notify()
+          continue
+        }
+        let sample = null
+        try {
+          sample = await this.readResources(settings.engineDir)
+        } catch {
+          /* a failed probe must not launch an unchecked worker */
+        }
+        if (this.stopping || this.paused) break
+        if (this.tickets.get(job.id) !== ticket) continue
+        const latest = this.store.settings()
+        if (this.running.size >= (latest.concurrency ?? 1)) break
+        const plan = planStart(sample, job, latest, [...this.running.values()])
+        if (plan.reason) {
+          this.waitForResources(job, plan.reason)
+          break
+        }
+        const current = { ...plan, id: job.id, cancelled: false, stop: null }
+        this.running.set(job.id, current)
+        void this.execute(job, current, ticket)
+      }
+    } catch (error) {
+      if (!this.stopping) {
+        console.warn('队列调度异常', error.message)
+        this.wakeIn(this.recheckMs)
+      }
+    } finally {
+      this.checking = false
+      if (this.again && !this.stopping) {
+        this.again = false
+        setImmediate(() => this.pump())
+      }
+    }
+  }
+  async execute(job, current, ticket) {
     const { id } = job
-    const current = { id, cancelled: false, stop: null }
-    this.active = current
     const save = (patch) => {
       this.store.update(id, patch)
       this.notify()
     }
     try {
-      save({ status: 'running', startedAt: Date.now(), stage: '准备工作区', progress: 0 })
-      const { outputDir, engineDir, gpuMemory } = this.store.settings()
+      save({
+        status: 'running',
+        waitReason: null,
+        retryAt: null,
+        startedAt: Date.now(),
+        stage: '准备工作区',
+        progress: 0,
+      })
+      const { outputDir, engineDir } = this.store.settings()
+      const { gpuMemory } = current
       if (!fs.statSync(job.source).isFile()) throw Error('原文件不存在')
       fs.mkdirSync(outputDir, { recursive: true })
       const workspace = this.store.createWorkspace(id)
@@ -278,7 +415,7 @@ class Queue extends EventEmitter {
         this.worker,
         config,
         (event) => {
-          if (current.cancelled || this.stopping) return
+          if (current.cancelled || this.stopping || this.running.get(id) !== current) return
           const now = Date.now()
           const p = Number.isFinite(event.progress)
             ? Math.min(99, Math.max(progress, event.progress))
@@ -299,14 +436,37 @@ class Queue extends EventEmitter {
       if (!fs.existsSync(output) || !fs.statSync(output).size) throw Error('未收到有效的输出文件')
       save({ output, progress: 100, status: 'done', stage: '已完成', finishedAt: Date.now(), eta: 0 })
     } catch (err) {
-      save({
-        status: current.cancelled ? 'cancelled' : 'error',
-        stage: current.cancelled ? '已取消' : String(err.message).slice(0, 520),
-        finishedAt: Date.now(),
-        eta: null,
-      })
+      if (!current.cancelled && !this.stopping && err.code === 'resource_shortage') {
+        // The driver can reject an allocation after a successful probe. Keep
+        // FIFO position but avoid repeatedly loading the model in a tight loop.
+        ticket.retries++
+        const delay = Math.min(this.recheckMs * 2 ** Math.min(ticket.retries - 1, 6), 300000)
+        ticket.retryAt = Date.now() + delay
+        const reason = /引擎初始化|缓存/.test(err.message) ? '等待引擎初始化' : '运行时资源不足'
+        save({
+          status: 'queued',
+          waitReason: 'resources',
+          retryAt: ticket.retryAt,
+          stage: reason + '，将自动重试',
+          progress: 0,
+          startedAt: null,
+          finishedAt: null,
+          fps: null,
+          eta: null,
+        })
+      } else {
+        save({
+          status: current.cancelled ? 'cancelled' : 'error',
+          stage: current.cancelled ? '已取消' : String(err.message).slice(0, 520),
+          finishedAt: Date.now(),
+          eta: null,
+          waitReason: null,
+          retryAt: null,
+        })
+      }
     } finally {
-      this.active = null
+      this.running.delete(id)
+      if (this.store.get(id)?.status !== 'queued') this.tickets.delete(id)
       this.notify()
       if (!this.stopping) setImmediate(() => this.pump())
     }

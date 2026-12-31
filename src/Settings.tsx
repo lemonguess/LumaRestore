@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react'
-import { X, FolderOpen, HardDrive, Boxes, FolderOutput, History } from 'lucide-react'
+import { X, FolderOpen, HardDrive, Boxes, FolderOutput, History, Layers } from 'lucide-react'
 import { api, message, size, type Preferences, type FolderKey, type Sensitivity } from './model'
 export function SensitivityPicker({
   value,
@@ -106,7 +106,11 @@ export function Settings({
   async function submit() {
     try {
       await api.configure(data)
-      notify('设置已保存，默认参数用于新导入的素材')
+      notify(
+        data.concurrency !== initial.concurrency
+          ? '设置已保存，任务并发数已更新'
+          : '设置已保存，默认参数用于新导入的素材',
+      )
       close()
     } catch (e) {
       setError(message(e))
@@ -157,6 +161,28 @@ export function Settings({
                 </button>
               </div>
             ))}
+          </div>
+          <h4>任务队列</h4>
+          <div className="sheet">
+            <div className="dir concurrency">
+              <Layers />
+              <div>
+                <strong>任务并发数</strong>
+                <p id="concurrency-help">资源不足时自动等待，调低并发不打断运行中任务。</p>
+              </div>
+              <select
+                aria-label="任务并发数"
+                aria-describedby="concurrency-help"
+                value={data.concurrency}
+                onChange={(e) => set({ ...data, concurrency: Number(e.target.value) })}
+              >
+                {[1, 2, 3, 4].map((count) => (
+                  <option key={count} value={count}>
+                    {count === 1 ? '1 个（默认）' : count + ' 个'}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
           <h4>定时清理</h4>
           <div className="sheet">
