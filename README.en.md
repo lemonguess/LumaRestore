@@ -15,14 +15,16 @@ Both modes also require at least **6 GiB of available physical RAM** and **6 GiB
 
 > **AI-generated details are estimates.** They may differ from what the mosaic concealed. Only edit material you have permission to process. Avoid using generated details to identify people or establish facts. Label AI-restored material when sharing it and follow the terms of each model and tool.
 
-![LumaRestore workspace with two regions selected for mosaic repair](docs/workbench.jpg)
+![LumaRestore video preview with Kiyo-LTX automatic mosaic detection and export range controls](docs/workbench.png)
 
-The screenshot shows two selections before processing and uses simulated hardware readings. The welcome screen demonstrates the comparison slider with an [original landscape image](docs/artwork.md). A canvas downsamples the left side, and the right side shows the original. After a real job finishes, the slider compares your source file with the exported result.
+Scrub the timeline below the preview to choose a starting point. To try a five-second repair, click **从 … 开始** (Start here), **试修 5 秒** (Try 5 seconds), then **开始修复** (Start repair).
 
 <details>
 <summary>Show the 2× super-resolution controls and output dimensions</summary>
 
 ![Super-resolution settings with input and expected output dimensions](docs/upscale.jpg)
+
+The upscaling screenshot uses an [original landscape image](docs/artwork.md) and simulated hardware readings. The welcome screen uses the same landscape to demonstrate the slider, with a downsampled version on the left and the original on the right.
 
 </details>
 
